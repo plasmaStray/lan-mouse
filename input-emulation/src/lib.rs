@@ -17,6 +17,9 @@ mod x11;
 #[cfg(wlroots)]
 mod wlroots;
 
+#[cfg(wlroots)]
+pub mod keyboard_state;
+
 #[cfg(rdp)]
 mod xdg_desktop_portal;
 

@@ -75,3 +75,28 @@ This ensures that
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
 
+
+
+## wlroots virtual keyboard state
+
+The wlroots backend uses the compositor-provided keymap to calculate XKB
+layout actions before sending explicit modifiers to the virtual keyboard.
+`input_emulation::keyboard_state::KeyboardState::new` parses that keymap;
+`process` turns a keyboard event into ordered key/modifier requests. The
+backend and integration tests use the same processing interface.
+
+Layout group belongs to the receiver and persists across peer leave/re-entry,
+matching the lifetime of the shared virtual keyboard. Sender snapshots
+synchronize held Shift/Control/Alt/Meta at entry; their group does not overwrite
+the receiver group. Once physical modifier keys are known, their local keymap
+mapping wins over sender mappings, including right Alt as Level3. A zero
+snapshot releases known depressed modifiers without resetting the group.
+Sender latched and locked masks are forwarded, and local lock-key transitions
+are applied without clearing unrelated lock bits on ordinary keys.
+
+This path requires libxkbcommon when building with the `wlroots` feature. The
+new state is exclusively owned and exposed without XKB handles; shared virtual
+inputs serialize access through a mutex. Entry inference covers the standard
+physical modifier keys, rather than arbitrary custom keys used as modifiers.
+The current virtual keyboard retains its initial keymap for its lifetime, as
+before; live keymap replacement is outside this change.

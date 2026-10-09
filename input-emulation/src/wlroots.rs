@@ -1,11 +1,13 @@
 use crate::error::EmulationError;
 
 use super::{Emulation, error::WlrootsEmulationCreationError};
+use crate::keyboard_state::KeyboardState;
 use async_trait::async_trait;
-use bitflags::bitflags;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wayland_client::WEnum;
@@ -30,7 +32,7 @@ use wayland_client::{
     protocol::{wl_registry, wl_seat},
 };
 
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 use super::EmulationHandle;
 use super::error::WaylandBindError;
@@ -39,6 +41,8 @@ struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
     /// shared by all clients, so the keymap fd is sent once instead of once per client
     keyboard: Option<Vk>,
+    keyboard_state: Option<Arc<Mutex<KeyboardState>>>,
+    keymap_error: Option<io::Error>,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
@@ -77,6 +81,8 @@ impl WlrootsEmulation {
             state: State {
                 keymap: None,
                 keyboard: None,
+                keyboard_state: None,
+                keymap_error: None,
                 input_for_client,
                 seat,
                 vpm,
@@ -87,6 +93,9 @@ impl WlrootsEmulation {
         };
         while emulate.state.keymap.is_none() {
             emulate.queue.blocking_dispatch(&mut emulate.state)?;
+            if let Some(error) = emulate.state.keymap_error.take() {
+                return Err(error.into());
+            }
         }
         // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
         // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
@@ -116,7 +125,7 @@ impl State {
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::empty())),
+            keyboard_state: self.keyboard_state.as_ref().expect("parsed keymap").clone(),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -188,7 +197,7 @@ impl Emulation for WlrootsEmulation {
 struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
-    modifiers: Arc<Mutex<XMods>>,
+    keyboard_state: Arc<Mutex<KeyboardState>>,
 }
 
 impl VirtualInput {
@@ -226,35 +235,26 @@ impl VirtualInput {
                 }
                 self.pointer.frame();
             }
-            Event::Keyboard(e) => match e {
-                KeyboardEvent::Key { time, key, state } => {
-                    self.keyboard.key(time, key, state as u32);
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        if mods.update_by_key_event(key, state) {
-                            log::trace!("Key triggers modifier change: {mods:?}");
-                            self.keyboard.modifiers(
-                                mods.mask_pressed().bits(),
-                                0,
-                                mods.mask_locks().bits(),
-                                0,
-                            );
+            Event::Keyboard(event) => {
+                let events = self
+                    .keyboard_state
+                    .lock()
+                    .expect("keyboard state poisoned")
+                    .process(event);
+                for event in events {
+                    match event {
+                        KeyboardEvent::Key { time, key, state } => {
+                            self.keyboard.key(time, key, state as u32)
                         }
+                        KeyboardEvent::Modifiers {
+                            depressed,
+                            latched,
+                            locked,
+                            group,
+                        } => self.keyboard.modifiers(depressed, latched, locked, group),
                     }
                 }
-                KeyboardEvent::Modifiers {
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
-                    group,
-                } => {
-                    // Synchronize internal modifier state, assuming server is authoritative
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        mods.update_by_mods_event(e);
-                    }
-                    self.keyboard
-                        .modifiers(mods_depressed, mods_latched, mods_locked, group);
-                }
-            },
+            }
         }
         Ok(())
     }
@@ -287,6 +287,36 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
+            // Parse without changing the offset of the fd sent to the compositor.
+            // The virtual keyboard and its XKB owner share one lifetime.
+            if state.keyboard.is_none() {
+                let parsed = (|| -> io::Result<KeyboardState> {
+                    if u32::from(format) != 1 || size == 0 || size > 16 * 1024 * 1024 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsupported XKB keymap",
+                        ));
+                    }
+                    let file = File::from(fd.try_clone()?);
+                    let mut bytes = vec![0; size as usize];
+                    file.read_exact_at(&mut bytes, 0)?;
+                    if bytes.last() == Some(&0) {
+                        bytes.pop();
+                    }
+                    let text = String::from_utf8(bytes)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    KeyboardState::new(text).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "failed to compile XKB keymap")
+                    })
+                })();
+                match parsed {
+                    Ok(keyboard) => state.keyboard_state = Some(Arc::new(Mutex::new(keyboard))),
+                    Err(error) => {
+                        state.keymap_error = Some(error);
+                        return;
+                    }
+                }
+            }
             state.keymap = Some((u32::from(format), fd, size));
         }
     }
@@ -309,76 +339,5 @@ impl Dispatch<WlSeat, ()> for State {
                 seat.get_keyboard(qhandle, ());
             }
         }
-    }
-}
-
-// From X11/X.h
-bitflags! {
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    struct XMods: u32 {
-        const ShiftMask = (1<<0);
-        const LockMask = (1<<1);
-        const ControlMask = (1<<2);
-        const Mod1Mask = (1<<3);
-        const Mod2Mask = (1<<4);
-        const Mod3Mask = (1<<5);
-        const Mod4Mask = (1<<6);
-        const Mod5Mask = (1<<7);
-    }
-}
-
-impl XMods {
-    fn update_by_mods_event(&mut self, evt: KeyboardEvent) {
-        if let KeyboardEvent::Modifiers {
-            depressed, locked, ..
-        } = evt
-        {
-            *self = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(locked);
-        }
-    }
-
-    fn update_by_key_event(&mut self, key: u32, state: u8) -> bool {
-        if let Ok(key) = scancode::Linux::try_from(key) {
-            log::trace!("Attempting to process modifier from: {key:#?}");
-            let pressed_mask = match key {
-                scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-                scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-                scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightalt => XMods::Mod1Mask,
-                scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightmeta => XMods::Mod4Mask,
-                _ => XMods::empty(),
-            };
-
-            let locked_mask = match key {
-                scancode::Linux::KeyCapsLock => XMods::LockMask,
-                scancode::Linux::KeyNumlock => XMods::Mod2Mask,
-                scancode::Linux::KeyScrollLock => XMods::Mod3Mask,
-                _ => XMods::empty(),
-            };
-
-            // unchanged
-            if pressed_mask.is_empty() && locked_mask.is_empty() {
-                log::trace!("{key:#?} is not a modifier key");
-                return false;
-            }
-            match state {
-                1 => self.insert(pressed_mask),
-                _ => {
-                    self.remove(pressed_mask);
-                    self.toggle(locked_mask);
-                }
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    fn mask_locks(&self) -> XMods {
-        *self & (XMods::LockMask | XMods::Mod2Mask | XMods::Mod3Mask)
-    }
-
-    fn mask_pressed(&self) -> XMods {
-        *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
     }
 }
