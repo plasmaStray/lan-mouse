@@ -6,7 +6,7 @@ Snapshot captured on 2026-10-09 from `dana4-omarchy`. These files document the c
 
 Dmitry's Bluetooth mechanical keyboard is paired with the MacBook (`mz-958`, `192.168.1.44`). The Mac display is on the left; the Omarchy display (`dana4-omarchy`, `192.168.1.141`) is on the right. Moving the cursor from Mac to PC redirects the keyboard input through Lan Mouse. PC runs the receiving daemon as a user systemd service.
 
-The desired behavior is to keep using the physical Control key across both systems. Mac's Karabiner remaps Left Control to Command locally. According to the Mac-side inspection, Lan Mouse's enter hook disables that one rule for PC input, and Hammerspoon restores it after detecting a return to the Mac. Other Karabiner rules remain enabled. The Mac files are maintained separately in the sibling `macbook/` directory.
+The desired behavior is to keep using the physical Control key across both systems. Mac's Karabiner remaps Left Control to Command locally. According to the Mac-side inspection, Lan Mouse's enter hook disables that one rule for PC input, and Hammerspoon restores it after detecting a return to the Mac. Other Karabiner rules keep their existing enabled state; the exported profile also retains rules marked `enabled: false`. The Mac files are maintained separately in the sibling `macbook/` directory.
 
 ## Files and observed state
 
