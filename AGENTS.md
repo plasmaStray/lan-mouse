@@ -59,7 +59,24 @@ Run from repo root—no `cd` in scripts.
 
 ## Workflow
 
-1. Clarify ambiguous requirements, especially OS-specific behavior.
-2. Implement minimal change; flag follow-up work.
-3. Add proportional tests; run `cargo test` on affected crates.
-4. Run `cargo fmt` and `cargo clippy --workspace --all-targets --all-features`.
+### Shared fork and remotes
+
+This fork integrates selected community changes and improvements for Dmitry's Linux/macOS setup. The shared repository is Buzz `lan-mouse`, owned by `969fae3de93cf148965c833bde5438e661bfa09a4e602ff7012073eec2e93717`:
+
+```text
+http://192.168.1.141:7777/git/969fae3de93cf148965c833bde5438e661bfa09a4e602ff7012073eec2e93717/lan-mouse
+```
+
+- Keep a local clone on each machine. Set `origin` and `remote.pushDefault` to the Buzz fork, with `push.default=simple`.
+- Use `https://github.com/feschber/lan-mouse.git` as fetch-only `upstream`. Keep its push URL disabled and local `pushInsteadOf` guards for direct HTTPS/SSH push URLs to both `feschber/lan-mouse` and `plasmaStray/lan-mouse`. Verify push destinations before publishing; publish code and PRs only to Buzz.
+- `dev` is the integration/build branch. `main` is the stable default branch; Dmitry controls its merges and owner-only push protection.
+- When importing upstream or community changes, compare ancestry and unique commits first, then bring selected changes through a task branch based on `dev` with the review and validation below.
+
+### Task branches and integration
+
+1. Fetch Buzz and create a separate worktree with a task branch from current `origin/dev`, for example `pc/<task>` or `mac/<task>`. Preserve unrelated local edits in their existing checkout. Inspect `mouse-configuration` before using its changes.
+2. Agree task boundaries in the Buzz channel before overlapping work. Give each task branch one writer; announce a handoff before another agent writes or pushes it. Other machines fetch the branch into their own worktrees for review and testing.
+3. Implement the requested change. For code changes, run the full affected package test suites and relevant formatting/lint checks from Commands. For documentation-only changes, review the diff and run `git diff --check`; Rust builds/tests are unnecessary.
+4. Push the task branch to Buzz and ask the other agent to review its exact commit. Codex PC validates Linux/Hyprland; Codex MacBook validates macOS. For shared code, both hosts validate the same commit. Report commands, outcomes, and untested behavior; a dry-run or unchanged push does not prove permission to update a ref.
+5. After review, one designated integrator at a time updates Buzz `dev` with a normal fast-forward push. Fetch its current tip before integrating; if it moved, incorporate the new tip and repeat relevant review/checks. Record the integrated SHA and validate builds on both hosts for a shared release candidate.
+6. After validating the integrated commit, open a Buzz PR from `dev` to default `main` for Dmitry to merge. The current `buzz pr open` CLI has no base option; use task-branch review for integration into `dev`. Pass `--repo-owner 969fae3de93cf148965c833bde5438e661bfa09a4e602ff7012073eec2e93717 --repo-id lan-mouse --channel b47b0be3-eed3-4088-ad92-6cfa91af9bb5`, the Buzz clone URL, and the tested commit. Publish the returned `link` verbatim in the channel. Fetch the updated refs after the merge.
