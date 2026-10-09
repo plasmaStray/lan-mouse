@@ -9,6 +9,9 @@ use xkbcommon::xkb;
 /// seed held modifiers, but their layout group is intentionally ignored.
 pub struct KeyboardState {
     state: xkb::State,
+    // Keep every XKB object from this dedicated context under one owner.
+    _keymap: xkb::Keymap,
+    _context: xkb::Context,
     pressed: HashSet<u32>,
     synthetic: HashSet<u32>,
     modifier_keys: Vec<(u32, u32)>,
@@ -16,10 +19,18 @@ pub struct KeyboardState {
     locked: u32,
 }
 
-// SAFETY: the XKB state and its keymap have exclusive ownership here. No XKB
-// pointers or reference-counted handles escape this type. Access requires &mut
-// self; sharing in wlroots is protected by a Mutex. Neither object is tied to
-// the creating thread, and no cloned keymap survives construction.
+// SAFETY: this confines the complete, dedicated Context/Keymap/State graph.
+// xkbcommon's Context contract states that objects from different contexts
+// share no memory/state (xkbcommon.h, "Library context"). Its Rust wrapper is
+// !Send because raw handles can be cloned/exported with non-atomic refcounts;
+// we never expose those operations or share a context with another owner.
+// All construction probes die before return; no handles/callbacks/userdata
+// escape. Exclusive &mut self (or the backend Mutex) protects both updates and
+// refcounts, and Drop runs only with exclusive ownership. Moving the whole
+// graph does not leave an object/refcount on the previous thread. This is the
+// same confinement used by Smithay v0.7.0's Xkb Send wrapper:
+// https://github.com/Smithay/smithay/blob/v0.7.0/src/input/keyboard/mod.rs#L125-L190
+// This is not a claim that arbitrary xkb::State handles are thread-safe.
 unsafe impl Send for KeyboardState {}
 
 impl KeyboardState {
@@ -55,6 +66,8 @@ impl KeyboardState {
         }
         Some(Self {
             state: xkb::State::new(&keymap),
+            _keymap: keymap,
+            _context: context,
             pressed: HashSet::new(),
             synthetic: HashSet::new(),
             modifier_keys,

@@ -40,3 +40,22 @@ removed and the full suite passed again. This establishes a red-capable
 processor/request-loop check, not a claim that the test was run on the old
 production commit or on a live compositor. Local negative-control output is
 `/home/dmitry/.scratch/receiver-xkb-negative-control.txt`.
+
+## Send ownership review
+
+The raw xkbcommon Rust handles expose Clone/get_raw_ptr/get_keymap and do not
+implement Send. `KeyboardState` instead owns a dedicated Context, Keymap, and
+State together, with private fields and no handle-exporting or cloning methods.
+Construction probes are dropped before the owner can be transferred; the
+constructor accepts text, never an externally shared XKB handle. No callbacks
+or user data are installed. All state/refcount access requires exclusive owner
+access or the backend mutex; destruction also has exclusive ownership.
+
+The [library context contract](https://github.com/xkbcommon/libxkbcommon/blob/xkbcommon-1.13.2/include/xkbcommon/xkbcommon.h)
+states that different contexts' objects share no memory or state. The upstream
+[Smithay v0.7.0 Xkb wrapper](https://github.com/Smithay/smithay/blob/v0.7.0/src/input/keyboard/mod.rs#L125-L190)
+explicitly permits transfer of a complete owned Context/Keymap/State graph,
+provided no additional reference counts remain on the old thread, and uses
+unsafe Send with mutex confinement. This is the ownership pattern adopted
+here, not a blanket thread-safety guarantee for raw XKB objects. Retaining the
+entire graph in this owner makes that invariant directly inspectable.
