@@ -10,6 +10,8 @@ Run `bash docs/investigations/observe-altgr.sh <capture-directory>` in a visible
 
 For each Linux layout group, capture `3`, right Alt press/release, left Alt+3, and right Alt+3. Record group and ordering from the modifier events rather than guessing which group was selected at startup. Ctrl+Space between runs is a test input, not a configuration edit.
 
+After restarting Mac Lan Mouse for a diagnostic build, first verify fresh unmodified input reaches `wev` on PC. Dmitry reports that PC's user service sometimes needs a restart after a Mac restart; [the reconnection note](lan-mouse-reconnection.md) specifies how to record this intermittent workaround. Preserve pre-restart evidence and label trials before/after a service restart separately. Treat failed connection establishment separately from a delivered chord with the wrong modifier mask.
+
 Inspect the keysyms and effective/depressed modifier names around the `3` event. Right Alt may be labeled `ISO_Level3_Shift` while the actual mask still says Mod1; retain both key events and modifier events rather than treating the keysym alone as proof of level-three selection. The pass signal is the `3` chord producing `numbersign`/`#` with the appropriate level-three state, compared with the direct-input control. A missing `#` reproduces the symptom but does not alone isolate Mac capture versus PC emulation.
 
 After the human trial, add a small redacted event excerpt, test sequence, selected groups, installed build, and verdict here. If the trace lacks the expected focus/key events, repeat with correct focus before changing code. Follow the boundary-isolation plan in the upstream research note only after this observation.
