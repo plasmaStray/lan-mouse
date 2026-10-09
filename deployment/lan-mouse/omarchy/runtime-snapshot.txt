@@ -1,0 +1,36 @@
+Captured: 2026-10-09, Asia/Yekaterinburg
+Host: dana4-omarchy
+
+Source files (SHA-256):
+82fc735bb0a99e076713b3a1de664e288b112aa6d969d4c76e9e2791c02ef193  /home/dmitry/.config/lan-mouse/config.toml -> config.toml
+96018c6ea1ca14bf6c0b5873d333db20aba566247b6dbf3168d069c31977fd6d  /home/dmitry/.config/systemd/user/lan-mouse.service -> lan-mouse.service
+c5b89813acbfe2d8a4911cc0f06efcd42376e367eeb0bcddf9fb6a0ce6314ab1  /home/dmitry/.config/hypr/input.conf -> hypr-input.conf
+
+$ lan-mouse --version
+lan-mouse 0.11.0
+branch:makepkg
+commit_hash:3ee491e6
+build_time:2026-09-28 04:38:40 +00:00
+build_env:rustc 1.93.0 (254b59607 2026-01-19),stable-x86_64-unknown-linux-gnu
+
+$ systemctl --user show lan-mouse -p FragmentPath -p ExecStart -p ActiveState -p SubState -p UnitFileState
+ActiveState=active
+SubState=running
+FragmentPath=/home/dmitry/.config/systemd/user/lan-mouse.service
+UnitFileState=enabled
+ExecStart={ path=/usr/bin/lan-mouse ; argv[]=/usr/bin/lan-mouse daemon ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+
+$ hyprctl getoption input:kb_layout
+str: ru,ru
+set: true
+
+$ hyprctl getoption input:kb_variant
+str: ruchey_en,ruchey_ru
+set: true
+
+$ hyprctl getoption input:kb_options
+str: compose:caps,shift:both_capslock,lv3:ralt_switch,grp:ctrl_space_toggle
+set: true
+
+$ pacman -Qo /usr/share/X11/xkb/symbols/ru
+/usr/share/xkeyboard-config-2/symbols/ru is owned by xkeyboard-config 2.48-1
