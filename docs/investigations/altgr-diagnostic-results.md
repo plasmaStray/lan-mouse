@@ -23,11 +23,11 @@ Mac reported TCC/capture failures during direct executable launch and subsequent
 
 ## Remaining gates
 
-Control+Space/group switching is a separate pending trial; all events here remained group 0. Holding Alt before crossing was excluded: the known Begin/WaitingForAck snapshot delivery problem still blocks application-code integration into dev. Fast Right Alt chords remain untested. Mac should restore the ordinary application after diagnostic testing and report its process/build.
+Control+Space/group switching failed in the separate trial below; all recorded group events remained 0. Holding Alt before crossing was excluded: the known Begin/WaitingForAck snapshot delivery problem still blocks application-code integration into dev. Fast Right Alt chords remain untested. Mac should restore the ordinary application after diagnostic testing and report its process/build.
 
 ## Evidence
 
-Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-115342/`. Raw `wev.log` continues recording for the group trial; the bounded `altgr-first-trial-excerpt.txt` contains only requested keys and related focus/modifier events, SHA-256 `03cd42f3161023d14fbe69cef9c1e860ee64c226774f46b63543935cb3d80995`. PC journals before restart, after Launch Services, and before the key trial are retained there. Markdown event lines have trailing whitespace removed; the local excerpt and its hash remain unchanged. Sender metadata is Mac-reported; receiver journal and events were checked locally on PC.
+Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-115342/`. Raw `wev.log` was retained locally after both trials; the bounded `altgr-first-trial-excerpt.txt` contains only requested keys and related focus/modifier events, SHA-256 `03cd42f3161023d14fbe69cef9c1e860ee64c226774f46b63543935cb3d80995`. PC journals before restart, after Launch Services, and before the key trial are retained there. Markdown event lines have trailing whitespace removed; the local excerpt and its hash remain unchanged. Sender metadata is Mac-reported; receiver journal and events were checked locally on PC.
 
 ```text
 [        16:     wl_keyboard] enter: serial: 182901; surface: 3
@@ -168,6 +168,113 @@ Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-1153
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182947; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+```
+
+## Separate Control+Space trial
+
+Dmitry confirmed completion of the second sequence at 07:43:05 UTC. The sequence generated 12 key press/release events:
+
+| Action | Observed event |
+| --- | --- |
+| 3 | `3`, serial 183423 |
+| Control press | `Control_L`, key 37; depressed Control (`0x04`) |
+| Space while Control held | `ISO_Next_Group`, key 65, serial 183429 |
+| Release Control | depressed mask zero |
+| Physical Latin A position, left of S | `a`, key 38, serial 183435 |
+| Right Alt+3 | `numbersign` / `#`, serial 183442 |
+
+Every modifier event in this bounded trial reported group 0; no group 1 event was recorded. Thus the switching key reached the Linux keymap, but a layout-group change was not observed and the following letter remained Latin. Level3 still worked after this failed switch. This corroborates the second user-reported problem without merging it with the AltGr result.
+
+Mac source sends `Modifiers.group=0`, a candidate mechanism for overriding receiver layout state. This observation alone does not distinguish sender overwrite from receiver handling of `ISO_Next_Group`. Next investigation should trace the receiver's group update around the Space event and subsequent sender modifier packets, in a separate feature branch. Do not call the AltGr experiment a fix for layout switching.
+
+Local bounded excerpt: `group-trial-excerpt.txt`, SHA-256 `3a6c7f8ff7f9668a2692354bc62ae27131f402af9e921d5b869dfa04244b0d32`. Markdown lines below have trailing whitespace removed; raw local evidence stays unchanged.
+
+```text
+[        16:     wl_keyboard] enter: serial: 183418; surface: 3
+[        16:     wl_keyboard] modifiers: serial: 183419; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000010: Mod2
+[        16:     wl_keyboard] key: serial: 183423; time: 0; key: 12; state: 1 (pressed)
+                      sym: 3            (51), utf8: '3'
+[        16:     wl_keyboard] key: serial: 183424; time: 0; key: 12; state: 0 (released)
+                      sym: 3            (51), utf8: ''
+[        16:     wl_keyboard] key: serial: 183425; time: 0; key: 37; state: 1 (pressed)
+                      sym: Control_L    (65507), utf8: ''
+[        16:     wl_keyboard] modifiers: serial: 183426; group: 0
+                      depressed: 00000004: Control
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183427; group: 0
+                      depressed: 00000004: Control
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183428; group: 0
+                      depressed: 00000004: Control
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] key: serial: 183429; time: 0; key: 65; state: 1 (pressed)
+                      sym: ISO_Next_Group (65032), utf8: ''
+[        16:     wl_keyboard] key: serial: 183430; time: 0; key: 65; state: 0 (released)
+                      sym: ISO_Next_Group (65032), utf8: ''
+[        16:     wl_keyboard] key: serial: 183431; time: 0; key: 37; state: 0 (released)
+                      sym: Control_L    (65507), utf8: ''
+[        16:     wl_keyboard] modifiers: serial: 183432; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183433; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183434; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] key: serial: 183435; time: 0; key: 38; state: 1 (pressed)
+                      sym: a            (97), utf8: 'a'
+[        16:     wl_keyboard] key: serial: 183436; time: 0; key: 38; state: 0 (released)
+                      sym: a            (97), utf8: ''
+[        16:     wl_keyboard] key: serial: 183437; time: 0; key: 108; state: 1 (pressed)
+                      sym: ISO_Level3_Shift (65027), utf8: ''
+[        16:     wl_keyboard] modifiers: serial: 183438; group: 0
+                      depressed: 00000008: Mod1
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183439; group: 0
+                      depressed: 00000008: Mod1
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183440; group: 0
+                      depressed: 00000080: Mod5
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183441; group: 0
+                      depressed: 00000080: Mod5
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] key: serial: 183442; time: 0; key: 12; state: 1 (pressed)
+                      sym: numbersign   (35), utf8: '#'
+[        16:     wl_keyboard] key: serial: 183443; time: 0; key: 12; state: 0 (released)
+                      sym: numbersign   (35), utf8: ''
+[        16:     wl_keyboard] key: serial: 183444; time: 0; key: 108; state: 0 (released)
+                      sym: ISO_Level3_Shift (65027), utf8: ''
+[        16:     wl_keyboard] modifiers: serial: 183445; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183446; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183447; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[        16:     wl_keyboard] modifiers: serial: 183449; group: 0
                       depressed: 00000000
                       latched: 00000000
                       locked: 00000000
