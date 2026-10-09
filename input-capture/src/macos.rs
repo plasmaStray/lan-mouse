@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn right_option_release_outside_capture_does_not_leak_into_next_capture() {
+    fn option_state_can_be_updated_after_local_release() {
         let mut state = OptionKeyState::default();
 
         assert_eq!(state.update(MAC_VK_RIGHT_OPTION, true), Some(true));
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn next_capture_receives_current_modifier_snapshot() {
+    fn modifier_snapshot_reflects_right_option_state() {
         let mut modifiers = CaptureModifiers::default();
         modifiers.options.update(MAC_VK_RIGHT_OPTION, true);
         modifiers.depressed |= modifiers.options.modifiers();

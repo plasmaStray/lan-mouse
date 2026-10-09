@@ -9,7 +9,10 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::ProtoEvent;
+use lan_mouse_proto::{
+    ProtoEvent,
+    capture::{CaptureProtocol, PeerProtocolEvent},
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
@@ -278,19 +281,11 @@ impl CaptureTask {
                     None => return Ok(()),
                 },
                 (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
-                        }
-                    }
-
-                    match event {
+                    match self.protocol.peer_event(handle, self.active_client, event) {
                         // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
+                        PeerProtocolEvent::Acknowledged(snapshot) => {
                             log::info!("client {handle} acknowledged the connection!");
-                            if let Some(event) = self.protocol.acknowledge() {
+                            if let Some(event) = snapshot {
                                 if let Err(e) = self.conn.send(event, handle).await {
                                     log::warn!("failed to send modifier snapshot after ACK: {e}");
                                     self.release_capture(capture).await?;
@@ -298,11 +293,11 @@ impl CaptureTask {
                             }
                         }
                         // client disconnected
-                        ProtoEvent::Leave(_) => {
+                        PeerProtocolEvent::Leave => {
                             log::info!("releasing capture: left remote client device region");
                             self.release_capture(capture).await?;
                         },
-                        _ => {}
+                        PeerProtocolEvent::Ignore => {}
                     }
                 },
                 e = self.request_rx.recv() => match e.expect("channel closed") {
@@ -398,6 +393,7 @@ impl CaptureTask {
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
+            self.protocol.release();
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
@@ -451,114 +447,6 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    WaitingForAck,
-    Sending,
-}
-
-#[derive(Default)]
-struct CaptureProtocol {
-    state: State,
-    pending_modifiers: Option<Event>,
-}
-
-impl CaptureProtocol {
-    fn begin(&mut self) {
-        self.state = State::WaitingForAck;
-        self.pending_modifiers = None;
-    }
-
-    fn input(&mut self, event: Event, opposite_pos: lan_mouse_proto::Position) -> ProtoEvent {
-        match self.state {
-            State::WaitingForAck => {
-                if matches!(event, Event::Keyboard(KeyboardEvent::Modifiers { .. })) {
-                    self.pending_modifiers = Some(event);
-                }
-                ProtoEvent::Enter(opposite_pos)
-            }
-            State::Sending => ProtoEvent::Input(event),
-        }
-    }
-
-    fn acknowledge(&mut self) -> Option<ProtoEvent> {
-        self.state = State::Sending;
-        self.pending_modifiers.take().map(ProtoEvent::Input)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CaptureProtocol, Event, KeyboardEvent, ProtoEvent};
-
-    #[test]
-    fn modifiers_seen_before_ack_are_sent_after_enter_ack() {
-        let mut protocol = CaptureProtocol::default();
-        let right_alt = Event::Keyboard(KeyboardEvent::Modifiers {
-            depressed: 1 << 7,
-            latched: 0,
-            locked: 0,
-            group: 0,
-        });
-
-        protocol.begin();
-        assert!(matches!(
-            protocol.input(right_alt, lan_mouse_proto::Position::Left),
-            ProtoEvent::Enter(lan_mouse_proto::Position::Left)
-        ));
-        assert!(matches!(
-            protocol.acknowledge(),
-            Some(ProtoEvent::Input(event)) if event == right_alt
-        ));
-    }
-
-    #[test]
-    fn latest_modifier_snapshot_is_sent_after_ack() {
-        let mut protocol = CaptureProtocol::default();
-        let right_alt_down = Event::Keyboard(KeyboardEvent::Modifiers {
-            depressed: 1 << 7,
-            latched: 0,
-            locked: 0,
-            group: 0,
-        });
-        let right_alt_up = Event::Keyboard(KeyboardEvent::Modifiers {
-            depressed: 0,
-            latched: 0,
-            locked: 0,
-            group: 0,
-        });
-
-        protocol.begin();
-        protocol.input(right_alt_down, lan_mouse_proto::Position::Left);
-        protocol.input(right_alt_up, lan_mouse_proto::Position::Left);
-        assert!(matches!(
-            protocol.acknowledge(),
-            Some(ProtoEvent::Input(event)) if event == right_alt_up
-        ));
-        assert!(matches!(
-            protocol.input(right_alt_down, lan_mouse_proto::Position::Left),
-            ProtoEvent::Input(event) if event == right_alt_down
-        ));
-    }
-
-    #[test]
-    fn new_capture_discards_the_previous_pending_snapshot() {
-        let mut protocol = CaptureProtocol::default();
-        let right_alt = Event::Keyboard(KeyboardEvent::Modifiers {
-            depressed: 1 << 7,
-            latched: 0,
-            locked: 0,
-            group: 0,
-        });
-
-        protocol.begin();
-        protocol.input(right_alt, lan_mouse_proto::Position::Left);
-        protocol.begin();
-        assert!(protocol.acknowledge().is_none());
-    }
 }
 
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
