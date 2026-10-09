@@ -12,7 +12,10 @@ following Cyrillic symbol in a mask-only receiving XKB state, held Alt/Control
 entry snapshots, keymap Level3 vs legacy sender Alt, zero reset, independent
 Shift releases, duplicate presses and opaque latched/locked mask retention.
 They do not exercise DTLS transport, Wayland socket delivery, Hyprland focus,
-InputEmulation's key-filtering wrapper, or pointer capture/return.
+pointer capture/return. Two additional routing tests exercise the real
+InputEmulation key filter and destroy/create cleanup around the production
+processor using a recording backend; they confirm that a filtered held-Alt
+key-up is followed by snapshot cleanup while Shift remains held.
 
 Group is receiver-owned and shared across peers for the virtual keyboard
 lifetime. Standard modifier key inference seeds held snapshots without mixing
@@ -28,3 +31,12 @@ backend so return transitions work. Collect focused wev only; no global key
 trace or restrictions on ordinary typing. Test both Control+Space and AltGr
 together, including release/re-entry and ordinary pointer return. Keep the
 installed service running until the agreed temporary trial.
+
+Validation on PC: complete input-emulation tests pass (11 integration + two
+routing tests), cargo fmt --check and package clippy --all-targets pass. A
+negative-control mutation changed only the outgoing group back to zero; the
+wire-request test failed with `a` instead of `Cyrillic_ef`. The mutation was
+removed and the full suite passed again. This establishes a red-capable
+processor/request-loop check, not a claim that the test was run on the old
+production commit or on a live compositor. Local negative-control output is
+`/home/dmitry/.scratch/receiver-xkb-negative-control.txt`.

@@ -1,7 +1,7 @@
 //! Receiver-owned XKB layout actions for virtual keyboards.
 use std::collections::HashSet;
 
-use input_event::KeyboardEvent;
+use input_event::{KeyboardEvent, scancode::Linux};
 use xkbcommon::xkb;
 
 /// Processes keys and sender snapshots into virtual-keyboard requests.
@@ -35,7 +35,17 @@ impl KeyboardState {
         // These physical modifier keys seed a snapshot received before their
         // key-down. Derive masks from the actual keymap, including right Alt.
         let mut modifier_keys = Vec::new();
-        for key in [42, 54, 29, 97, 56, 100, 125, 126] {
+        for code in [
+            Linux::KeyLeftShift,
+            Linux::KeyRightShift,
+            Linux::KeyLeftCtrl,
+            Linux::KeyRightCtrl,
+            Linux::KeyLeftAlt,
+            Linux::KeyRightalt,
+            Linux::KeyLeftMeta,
+            Linux::KeyRightmeta,
+        ] {
+            let key = code as u32;
             let mut probe = xkb::State::new(&keymap);
             probe.update_key(xkb::Keycode::new(key + 8), xkb::KeyDirection::Down);
             let mask = probe.serialize_mods(xkb::STATE_MODS_DEPRESSED);

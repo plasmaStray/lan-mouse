@@ -241,3 +241,6 @@ trait Emulation: Send {
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
 }
+
+#[cfg(all(test, wlroots))]
+mod keyboard_state_routing_tests;
