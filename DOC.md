@@ -35,6 +35,14 @@ the standardized event format.
 The dispatcher component takes events from the event receiver and passes them
 to the correct backend corresponding to the type of client.
 
+### Capture Protocol State
+`lan-mouse-proto::capture::CaptureProtocol` owns the sender-side state for one
+capture session. `begin()` starts a fresh session in the waiting-for-ack state,
+and `release()` ends it and discards any pending modifier snapshot. While waiting
+for the peer's ACK, the protocol retains the latest modifier snapshot; after an
+ACK from the active peer, it returns that snapshot for sending before normal
+input events continue. ACKs from inactive or stale peers are ignored.
+
 
 ## Requests
 
@@ -74,4 +82,3 @@ This ensures that
 - a) Events can never result in a feedback loop.
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
-
