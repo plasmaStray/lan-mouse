@@ -9,7 +9,10 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::ProtoEvent;
+use lan_mouse_proto::{
+    ProtoEvent,
+    capture::{CaptureProtocol, PeerProtocolEvent},
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
@@ -88,7 +91,7 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
-            state: Default::default(),
+            protocol: Default::default(),
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -172,7 +175,7 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
+    protocol: CaptureProtocol,
 }
 
 impl CaptureTask {
@@ -278,26 +281,23 @@ impl CaptureTask {
                     None => return Ok(()),
                 },
                 (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
-                        }
-                    }
-
-                    match event {
+                    match self.protocol.peer_event(handle, self.active_client, event) {
                         // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
+                        PeerProtocolEvent::Acknowledged(snapshot) => {
                             log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
+                            if let Some(event) = snapshot {
+                                if let Err(e) = self.conn.send(event, handle).await {
+                                    log::warn!("failed to send modifier snapshot after ACK: {e}");
+                                    self.release_capture(capture).await?;
+                                }
+                            }
                         }
                         // client disconnected
-                        ProtoEvent::Leave(_) => {
+                        PeerProtocolEvent::Leave => {
                             log::info!("releasing capture: left remote client device region");
                             self.release_capture(capture).await?;
                         },
-                        _ => {}
+                        PeerProtocolEvent::Ignore => {}
                     }
                 },
                 e = self.request_rx.recv() => match e.expect("channel closed") {
@@ -364,7 +364,7 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.state = State::WaitingForAck;
+            self.protocol.begin();
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -375,11 +375,7 @@ impl CaptureTask {
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
-            },
+            CaptureEvent::Input(e) => self.protocol.input(e, opposite_pos),
         };
 
         if let Err(e) = self.conn.send(event, handle).await {
@@ -397,6 +393,7 @@ impl CaptureTask {
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
+            self.protocol.release();
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
@@ -450,13 +447,6 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    WaitingForAck,
-    Sending,
 }
 
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {

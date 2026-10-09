@@ -57,7 +57,76 @@ struct InputCaptureState {
     /// bounds of the input capture area
     bounds: Bounds,
     /// current state of modifier keys
-    modifier_state: XMods,
+    modifier_state: CaptureModifiers,
+}
+
+#[derive(Debug, Default)]
+struct CaptureModifiers {
+    depressed: XMods,
+    locked: XMods,
+    /// left and right Option are distinct on macOS; only right Option is level three
+    options: OptionKeyState,
+}
+
+const MAC_VK_LEFT_OPTION: u16 = 58;
+const MAC_VK_RIGHT_OPTION: u16 = 61;
+
+#[derive(Debug, Default)]
+struct OptionKeyState {
+    left_pressed: bool,
+    right_pressed: bool,
+}
+
+impl OptionKeyState {
+    fn update(&mut self, keycode: u16, alternate_down: bool) -> Option<bool> {
+        // Virtual key codes from Carbon/HIToolbox: kVK_Option and kVK_RightOption.
+        let (is_left, current_pressed, other_pressed) = match keycode {
+            MAC_VK_LEFT_OPTION => (true, self.left_pressed, self.right_pressed),
+            MAC_VK_RIGHT_OPTION => (false, self.right_pressed, self.left_pressed),
+            _ => return None,
+        };
+
+        // CGEvent exposes only the aggregate Option flag. When the other Option
+        // key is held, that aggregate stays set on both press and release, so
+        // track the changed key independently.
+        let pressed = if !alternate_down {
+            false
+        } else if !other_pressed {
+            true
+        } else {
+            !current_pressed
+        };
+
+        if is_left {
+            self.left_pressed = pressed;
+        } else {
+            self.right_pressed = pressed;
+        }
+
+        Some(pressed)
+    }
+
+    fn modifiers(&self) -> XMods {
+        let mut modifiers = XMods::empty();
+        if self.left_pressed {
+            modifiers |= XMods::Mod1Mask;
+        }
+        if self.right_pressed {
+            modifiers |= XMods::Mod5Mask;
+        }
+        modifiers
+    }
+}
+
+impl CaptureModifiers {
+    fn event(&self) -> KeyboardEvent {
+        KeyboardEvent::Modifiers {
+            depressed: self.depressed.bits(),
+            latched: 0,
+            locked: self.locked.bits(),
+            group: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -211,7 +280,7 @@ fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
     result: &mut Vec<CaptureEvent>,
-    modifier_state: &mut XMods,
+    modifier_state: &mut CaptureModifiers,
 ) -> Result<(), CaptureError> {
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
         PointerEvent::Motion {
@@ -250,6 +319,11 @@ fn get_events(
             let mut depressed = XMods::empty();
             let mut mods_locked = XMods::empty();
             let cg_flags = ev.get_flags();
+            let keycode = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let option_key_state = modifier_state.options.update(
+                keycode,
+                cg_flags.contains(CGEventFlags::CGEventFlagAlternate),
+            );
 
             if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
                 depressed |= XMods::ShiftMask;
@@ -257,9 +331,7 @@ fn get_events(
             if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
                 depressed |= XMods::ControlMask;
             }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
-                depressed |= XMods::Mod1Mask;
-            }
+            depressed |= modifier_state.options.modifiers();
             if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
                 depressed |= XMods::Mod4Mask;
             }
@@ -269,8 +341,11 @@ fn get_events(
             }
 
             // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
-            *modifier_state = depressed;
+            let state = option_key_state
+                .map(u8::from)
+                .unwrap_or_else(|| u8::from(depressed > modifier_state.depressed));
+            modifier_state.depressed = depressed;
+            modifier_state.locked = mods_locked;
 
             if let Ok(key) = map_key(ev) {
                 let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
@@ -281,14 +356,7 @@ fn get_events(
                 result.push(key_event);
             }
 
-            let modifier_event = KeyboardEvent::Modifiers {
-                depressed: depressed.bits(),
-                latched: 0,
-                locked: mods_locked.bits(),
-                group: 0,
-            };
-
-            result.push(CaptureEvent::Input(Event::Keyboard(modifier_event)));
+            result.push(CaptureEvent::Input(Event::Keyboard(modifier_state.event())));
         }
         CGEventType::MouseMoved => {
             result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
@@ -515,6 +583,17 @@ fn create_event_tap<'a>(
             ) {
                 state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
             }
+        } else if matches!(event_type, CGEventType::FlagsChanged) {
+            // Keep modifier state current while input remains on the Mac. A
+            // modifier may be released locally after capture ends; missing
+            // that event would leave stale state for the next capture.
+            get_events(
+                &event_type,
+                cg_ev,
+                &mut res_events,
+                &mut state.modifier_state,
+            )
+            .unwrap_or_else(|e| log::error!("Failed to update local modifier state: {e}"));
         } else if matches!(event_type, CGEventType::MouseMoved) {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
@@ -523,6 +602,9 @@ fn create_event_tap<'a>(
                     .start_capture(cg_ev, new_pos)
                     .unwrap_or_else(|e| log::warn!("{e}"));
                 res_events.push(CaptureEvent::Begin);
+                res_events.push(CaptureEvent::Input(Event::Keyboard(
+                    state.modifier_state.event(),
+                )));
                 notify_tx
                     .blocking_send(ProducerEvent::Grab(new_pos))
                     .expect("Failed to send notification");
@@ -884,5 +966,63 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptureModifiers, MAC_VK_LEFT_OPTION, MAC_VK_RIGHT_OPTION, OptionKeyState, XMods};
+    use input_event::KeyboardEvent;
+
+    #[test]
+    fn right_option_uses_level_three_mask() {
+        let mut state = OptionKeyState::default();
+
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, true), Some(true));
+        assert_eq!(state.modifiers(), XMods::Mod5Mask);
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, false), Some(false));
+        assert!(state.modifiers().is_empty());
+    }
+
+    #[test]
+    fn left_and_right_option_track_independently() {
+        let mut state = OptionKeyState::default();
+
+        assert_eq!(state.update(MAC_VK_LEFT_OPTION, true), Some(true));
+        assert_eq!(state.modifiers(), XMods::Mod1Mask);
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, true), Some(true));
+        assert_eq!(state.modifiers(), XMods::Mod1Mask | XMods::Mod5Mask);
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, true), Some(false));
+        assert_eq!(state.modifiers(), XMods::Mod1Mask);
+        assert_eq!(state.update(MAC_VK_LEFT_OPTION, false), Some(false));
+        assert!(state.modifiers().is_empty());
+    }
+
+    #[test]
+    fn option_state_can_be_updated_after_local_release() {
+        let mut state = OptionKeyState::default();
+
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, true), Some(true));
+        // The pointer returned to the Mac before Right Option was released.
+        assert_eq!(state.update(MAC_VK_RIGHT_OPTION, false), Some(false));
+        assert_eq!(state.update(MAC_VK_LEFT_OPTION, true), Some(true));
+        assert_eq!(state.modifiers(), XMods::Mod1Mask);
+    }
+
+    #[test]
+    fn modifier_snapshot_reflects_right_option_state() {
+        let mut modifiers = CaptureModifiers::default();
+        modifiers.options.update(MAC_VK_RIGHT_OPTION, true);
+        modifiers.depressed |= modifiers.options.modifiers();
+
+        assert_eq!(
+            modifiers.event(),
+            KeyboardEvent::Modifiers {
+                depressed: XMods::Mod5Mask.bits(),
+                latched: 0,
+                locked: 0,
+                group: 0,
+            }
+        );
     }
 }
