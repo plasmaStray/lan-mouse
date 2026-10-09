@@ -25,6 +25,12 @@ Mac reported TCC/capture failures during direct executable launch and subsequent
 
 Control+Space/group switching failed in the separate trial below; all recorded group events remained 0. Holding Alt before crossing was excluded: the known Begin/WaitingForAck snapshot delivery problem still blocks application-code integration into dev. Fast Right Alt chords remain untested. Mac should restore the ordinary application after diagnostic testing and report its process/build.
 
+## Sender snapshot/ACK follow-up
+
+The manual `Right Alt+3` pass above was performed after entering the PC with all keys released. It did not measure chord speed; the Mod1→Mod5 interval before the digit remains an open timing question. A fast chord has not been tested.
+
+The sender-side failure occurs when a modifier snapshot arrives while the capture protocol is `WaitingForAck`: input is represented by another Enter and the modifier state is otherwise lost. A task-branch regression test first failed on this sequence, then passed after caching the latest modifier snapshot and sending it immediately after ACK. The current Mac feature work also sends a fresh snapshot at capture Begin and tracks left/right Option state outside capture. These tests validate the state helper and Linux-host compilation only; they do not demonstrate delivery by a diagnostic Mac app or resolve receiver-side group handling. Keep the code in its task branch pending independent review and an end-to-end probe, including the held-Right-Alt transition case.
+
 ## Evidence
 
 Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-115342/`. Raw `wev.log` was retained locally after both trials; the bounded `altgr-first-trial-excerpt.txt` contains only requested keys and related focus/modifier events, SHA-256 `03cd42f3161023d14fbe69cef9c1e860ee64c226774f46b63543935cb3d80995`. PC journals before restart, after Launch Services, and before the key trial are retained there. Markdown event lines have trailing whitespace removed; the local excerpt and its hash remain unchanged. Sender metadata is Mac-reported; receiver journal and events were checked locally on PC.

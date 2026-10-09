@@ -88,7 +88,7 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
-            state: Default::default(),
+            protocol: Default::default(),
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -172,7 +172,7 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
+    protocol: CaptureProtocol,
 }
 
 impl CaptureTask {
@@ -290,7 +290,12 @@ impl CaptureTask {
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(_) => {
                             log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
+                            if let Some(event) = self.protocol.acknowledge() {
+                                if let Err(e) = self.conn.send(event, handle).await {
+                                    log::warn!("failed to send modifier snapshot after ACK: {e}");
+                                    self.release_capture(capture).await?;
+                                }
+                            }
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -364,7 +369,7 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.state = State::WaitingForAck;
+            self.protocol.begin();
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -375,11 +380,7 @@ impl CaptureTask {
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
-            },
+            CaptureEvent::Input(e) => self.protocol.input(e, opposite_pos),
         };
 
         if let Err(e) = self.conn.send(event, handle).await {
@@ -457,6 +458,107 @@ enum State {
     #[default]
     WaitingForAck,
     Sending,
+}
+
+#[derive(Default)]
+struct CaptureProtocol {
+    state: State,
+    pending_modifiers: Option<Event>,
+}
+
+impl CaptureProtocol {
+    fn begin(&mut self) {
+        self.state = State::WaitingForAck;
+        self.pending_modifiers = None;
+    }
+
+    fn input(&mut self, event: Event, opposite_pos: lan_mouse_proto::Position) -> ProtoEvent {
+        match self.state {
+            State::WaitingForAck => {
+                if matches!(event, Event::Keyboard(KeyboardEvent::Modifiers { .. })) {
+                    self.pending_modifiers = Some(event);
+                }
+                ProtoEvent::Enter(opposite_pos)
+            }
+            State::Sending => ProtoEvent::Input(event),
+        }
+    }
+
+    fn acknowledge(&mut self) -> Option<ProtoEvent> {
+        self.state = State::Sending;
+        self.pending_modifiers.take().map(ProtoEvent::Input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptureProtocol, Event, KeyboardEvent, ProtoEvent};
+
+    #[test]
+    fn modifiers_seen_before_ack_are_sent_after_enter_ack() {
+        let mut protocol = CaptureProtocol::default();
+        let right_alt = Event::Keyboard(KeyboardEvent::Modifiers {
+            depressed: 1 << 7,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+
+        protocol.begin();
+        assert!(matches!(
+            protocol.input(right_alt, lan_mouse_proto::Position::Left),
+            ProtoEvent::Enter(lan_mouse_proto::Position::Left)
+        ));
+        assert!(matches!(
+            protocol.acknowledge(),
+            Some(ProtoEvent::Input(event)) if event == right_alt
+        ));
+    }
+
+    #[test]
+    fn latest_modifier_snapshot_is_sent_after_ack() {
+        let mut protocol = CaptureProtocol::default();
+        let right_alt_down = Event::Keyboard(KeyboardEvent::Modifiers {
+            depressed: 1 << 7,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        let right_alt_up = Event::Keyboard(KeyboardEvent::Modifiers {
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+
+        protocol.begin();
+        protocol.input(right_alt_down, lan_mouse_proto::Position::Left);
+        protocol.input(right_alt_up, lan_mouse_proto::Position::Left);
+        assert!(matches!(
+            protocol.acknowledge(),
+            Some(ProtoEvent::Input(event)) if event == right_alt_up
+        ));
+        assert!(matches!(
+            protocol.input(right_alt_down, lan_mouse_proto::Position::Left),
+            ProtoEvent::Input(event) if event == right_alt_down
+        ));
+    }
+
+    #[test]
+    fn new_capture_discards_the_previous_pending_snapshot() {
+        let mut protocol = CaptureProtocol::default();
+        let right_alt = Event::Keyboard(KeyboardEvent::Modifiers {
+            depressed: 1 << 7,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+
+        protocol.begin();
+        protocol.input(right_alt, lan_mouse_proto::Position::Left);
+        protocol.begin();
+        assert!(protocol.acknowledge().is_none());
+    }
 }
 
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
