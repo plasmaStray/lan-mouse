@@ -27,14 +27,14 @@ Control+Space/group switching is a separate pending trial; all events here remai
 
 ## Evidence
 
-Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-115342/`. Raw `wev.log` continues recording for the group trial; the bounded `altgr-first-trial-excerpt.txt` contains only requested keys and related focus/modifier events, SHA-256 `03cd42f3161023d14fbe69cef9c1e860ee64c226774f46b63543935cb3d80995`. PC journals before restart, after Launch Services, and before the key trial are retained there. Sender metadata is Mac-reported; receiver journal and events were checked locally on PC.
+Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-115342/`. Raw `wev.log` continues recording for the group trial; the bounded `altgr-first-trial-excerpt.txt` contains only requested keys and related focus/modifier events, SHA-256 `03cd42f3161023d14fbe69cef9c1e860ee64c226774f46b63543935cb3d80995`. PC journals before restart, after Launch Services, and before the key trial are retained there. Markdown event lines have trailing whitespace removed; the local excerpt and its hash remain unchanged. Sender metadata is Mac-reported; receiver journal and events were checked locally on PC.
 
 ```text
 [        16:     wl_keyboard] enter: serial: 182901; surface: 3
 [        16:     wl_keyboard] modifiers: serial: 182902; group: 0
                       depressed: 00000000
                       latched: 00000000
-                      locked: 00000010: Mod2 
+                      locked: 00000010: Mod2
 [        16:     wl_keyboard] key: serial: 182906; time: 0; key: 12; state: 1 (pressed)
                       sym: 3            (51), utf8: '3'
 [        16:     wl_keyboard] key: serial: 182907; time: 0; key: 12; state: 0 (released)
@@ -42,19 +42,19 @@ Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-1153
 [        16:     wl_keyboard] key: serial: 182908; time: 0; key: 108; state: 1 (pressed)
                       sym: ISO_Level3_Shift (65027), utf8: ''
 [        16:     wl_keyboard] modifiers: serial: 182909; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182910; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182911; group: 0
-                      depressed: 00000080: Mod5 
+                      depressed: 00000080: Mod5
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182912; group: 0
-                      depressed: 00000080: Mod5 
+                      depressed: 00000080: Mod5
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] key: serial: 182913; time: 0; key: 108; state: 0 (released)
@@ -74,19 +74,19 @@ Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-1153
 [        16:     wl_keyboard] key: serial: 182917; time: 0; key: 108; state: 1 (pressed)
                       sym: ISO_Level3_Shift (65027), utf8: ''
 [        16:     wl_keyboard] modifiers: serial: 182918; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182919; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182920; group: 0
-                      depressed: 00000080: Mod5 
+                      depressed: 00000080: Mod5
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182921; group: 0
-                      depressed: 00000080: Mod5 
+                      depressed: 00000080: Mod5
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] key: serial: 182922; time: 0; key: 12; state: 1 (pressed)
@@ -110,15 +110,15 @@ Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-1153
 [        16:     wl_keyboard] key: serial: 182928; time: 0; key: 64; state: 1 (pressed)
                       sym: Alt_L        (65513), utf8: ''
 [        16:     wl_keyboard] modifiers: serial: 182929; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182930; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182931; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] key: serial: 182932; time: 0; key: 64; state: 0 (released)
@@ -138,15 +138,15 @@ Local directory: `/home/dmitry/.scratch/lan-mouse-altgr-diagnostic-20261009-1153
 [        16:     wl_keyboard] key: serial: 182936; time: 0; key: 64; state: 1 (pressed)
                       sym: Alt_L        (65513), utf8: ''
 [        16:     wl_keyboard] modifiers: serial: 182937; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182938; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] modifiers: serial: 182939; group: 0
-                      depressed: 00000008: Mod1 
+                      depressed: 00000008: Mod1
                       latched: 00000000
                       locked: 00000000
 [        16:     wl_keyboard] key: serial: 182940; time: 0; key: 12; state: 1 (pressed)
