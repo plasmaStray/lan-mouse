@@ -1,0 +1,17 @@
+port = 4242
+release_bind = [
+    "KeyA",
+    "KeyS",
+    "KeyD",
+    "KeyF",
+]
+
+[[clients]]
+hostname = "dana4-omarchy"
+ips = ["192.168.1.141"]
+position = "right"
+activate_on_startup = true
+enter_hook = "/Users/dmitry.medvedev/scripts/lan-mouse/disable_remap.sh"
+
+[authorized_fingerprints]
+"09:f4:75:47:15:72:70:e8:c6:08:3b:87:77:08:8a:76:87:0c:ee:5d:5c:fc:65:02:88:ad:1a:99:1a:cf:67:b6" = "dana4-omarchy"
