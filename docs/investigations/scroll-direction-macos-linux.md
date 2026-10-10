@@ -92,5 +92,10 @@ repeated entry/release events. The user reported that scrolling moved as
 expected during this wheel-only Mac→Linux trial. This is a user-reported
 positive result for the opt-in OFF scenario and does not provide separate
 axis/direction measurements, Natural Scrolling ON behavior, trackpad behavior,
-or behavior with other receiver types. The Mac test app was still active at
-the time of this report; restoring production `c7cfb1f` is pending.
+or behavior with other receiver types. After the trial, the Mac was restored to
+production `c7cfb1f`. The running production app reported version `c7cfb1f6`,
+executable SHA-256
+`4a6af8b97931925f09958d8527251c58a2839535fc2e237ceb46367c71d18473`, and
+real CGEvent tap, MacOS capture, and macOS emulation with Accessibility
+authorized. The temporary test config is no longer active; the user config and
+certificate were unchanged.
