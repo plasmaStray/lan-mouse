@@ -59,3 +59,31 @@ provided no additional reference counts remain on the old thread, and uses
 unsafe Send with mutex confinement. This is the ownership pattern adopted
 here, not a blanket thread-safety guarantee for raw XKB objects. Retaining the
 entire graph in this owner makes that invariant directly inspectable.
+
+## Independent receiver scope and test organization
+
+The receiver implementation does not depend on the Mac sender snapshot patch.
+It processes existing Key/Modifiers events; a held Control snapshot is sufficient
+to perform a local layout action when Space arrives. Layout actions and modifier
+actions belong to the same compositor keymap/XKB state. The standard modifier
+key list, snapshot reconciliation, and release cleanup apply to Control, Shift,
+Alt and Meta; they are not a separate Mac AltGr implementation. Excluding Alt
+from that generic path would leave ordinary modifiers inconsistent with the
+new receiver-owned state.
+
+Tests now separate three review concerns under one integration harness:
+
+- `keyboard_state/layout.rs`: Control+Space actions, repeated toggles,
+  held Control entry, and the explicit-mask virtual-keyboard request path.
+- `keyboard_state/modifiers.rs`: modifier compatibility regressions, including
+  RightAlt/legacy sender mapping, independent Shift keys, and latched/locked masks.
+- `keyboard_state/capture_lifecycle.rs`: held modifier snapshot release, zero
+  cleanup after missing key-up, and retaining layout while releasing modifiers.
+
+The 2 wrapper routing tests remain separate from these 11 processor tests.
+All receiver tests construct only the receiver and existing protocol events;
+none imports the new sender CaptureProtocol. AltGr tests are regression coverage
+for modifier behavior affected by XKB state ownership, rather than a dependency
+on merging the sender PR. Their separation changes neither assertions nor
+production behavior. Shared runtime validation used both patches; independent
+receiver tests do not establish a new standalone end-to-end runtime trial.
