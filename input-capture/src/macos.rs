@@ -1,4 +1,6 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, CaptureOptions, Position, error::MacosCaptureCreationError,
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -61,6 +63,8 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: CaptureModifiers,
+    /// Opt-in scroll sign normalization for macOS Natural Scrolling off.
+    scroll_invert_when_natural_off: bool,
 }
 
 #[derive(Debug, Default)]
@@ -143,13 +147,14 @@ enum ProducerEvent {
 }
 
 impl InputCaptureState {
-    fn new() -> Result<Self, MacosCaptureCreationError> {
+    fn new(options: CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
         let mut res = Self {
             active_clients: Lazy::new(HashSet::new),
             current_pos: None,
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            scroll_invert_when_natural_off: options.macos_scroll_invert_when_natural_off,
         };
         res.update_bounds()?;
         Ok(res)
@@ -284,6 +289,7 @@ fn get_events(
     ev: &CGEvent,
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut CaptureModifiers,
+    scroll_invert_when_natural_off: bool,
 ) -> Result<(), CaptureError> {
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
         PointerEvent::Motion {
@@ -428,7 +434,11 @@ fn get_events(
             })))
         }
         CGEventType::ScrollWheel => {
-            let natural_scrolling = natural_scrolling_enabled();
+            let natural_scrolling = if scroll_invert_when_natural_off {
+                natural_scrolling_enabled()
+            } else {
+                true
+            };
             if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
                 let v =
                     ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
@@ -438,14 +448,22 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 0, // Vertical
-                        value: normalize_scroll_delta(v as f64, natural_scrolling),
+                        value: normalize_scroll_delta(
+                            v as f64,
+                            scroll_invert_when_natural_off,
+                            natural_scrolling,
+                        ),
                     })));
                 }
                 if h != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 1, // Horizontal
-                        value: normalize_scroll_delta(h as f64, natural_scrolling),
+                        value: normalize_scroll_delta(
+                            h as f64,
+                            scroll_invert_when_natural_off,
+                            natural_scrolling,
+                        ),
                     })));
                 }
             } else {
@@ -460,6 +478,7 @@ fn get_events(
                             axis: 0, // Vertical
                             value: normalize_scroll_delta(
                                 V120_STEPS_PER_LINE * v as i32,
+                                scroll_invert_when_natural_off,
                                 natural_scrolling,
                             ),
                         },
@@ -471,6 +490,7 @@ fn get_events(
                             axis: 1, // Horizontal
                             value: normalize_scroll_delta(
                                 V120_STEPS_PER_LINE * h as i32,
+                                scroll_invert_when_natural_off,
                                 natural_scrolling,
                             ),
                         },
@@ -484,9 +504,8 @@ fn get_events(
 }
 
 /// macOS has already applied its Natural Scrolling preference by the time a
-/// scroll event reaches this Session tap. Linux/Wayland receivers do not apply
-/// the Mac preference, so invert the captured sign only when Natural Scrolling
-/// is disabled to preserve the content-motion direction seen locally on Mac.
+/// scroll event reaches this Session tap. The opt-in inverts only when Natural
+/// Scrolling is disabled; otherwise the captured sign is preserved.
 fn natural_scrolling_enabled() -> bool {
     static NATURAL_SCROLLING_ENABLED: OnceLock<bool> = OnceLock::new();
     *NATURAL_SCROLLING_ENABLED.get_or_init(read_natural_scrolling_preference)
@@ -513,11 +532,15 @@ fn read_natural_scrolling_preference() -> bool {
     if has_valid_value != 0 { enabled } else { true }
 }
 
-fn normalize_scroll_delta<T>(value: T, natural_scrolling: bool) -> T
+fn normalize_scroll_delta<T>(value: T, invert_when_natural_off: bool, natural_scrolling: bool) -> T
 where
     T: std::ops::Neg<Output = T>,
 {
-    if natural_scrolling { value } else { -value }
+    if invert_when_natural_off && !natural_scrolling {
+        -value
+    } else {
+        value
+    }
 }
 
 fn create_event_tap<'a>(
@@ -610,11 +633,13 @@ fn create_event_tap<'a>(
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
+            let scroll_invert_when_natural_off = state.scroll_invert_when_natural_off;
             get_events(
                 &event_type,
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
+                scroll_invert_when_natural_off,
             )
             .unwrap_or_else(|e| {
                 log::error!("Failed to get events: {e}");
@@ -639,6 +664,7 @@ fn create_event_tap<'a>(
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
+                false,
             )
             .unwrap_or_else(|e| log::error!("Failed to update local modifier state: {e}"));
         } else if matches!(event_type, CGEventType::MouseMoved) {
@@ -785,10 +811,10 @@ pub struct MacOSInputCapture {
 }
 
 impl MacOSInputCapture {
-    pub async fn new() -> Result<Self, MacosCaptureCreationError> {
+    pub async fn new(options: CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
         request_macos_capture_permissions()?;
 
-        let state = Arc::new(Mutex::new(InputCaptureState::new()?));
+        let state = Arc::new(Mutex::new(InputCaptureState::new(options)?));
         let (event_tx, event_rx) = mpsc::channel(32);
         let (notify_tx, mut notify_rx) = mpsc::channel(32);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -1077,10 +1103,39 @@ mod tests {
     }
 
     #[test]
-    fn scroll_delta_preserves_natural_scrolling_and_inverts_classic_scrolling() {
-        assert_eq!(normalize_scroll_delta(12.5_f64, true), 12.5);
-        assert_eq!(normalize_scroll_delta(12.5_f64, false), -12.5);
-        assert_eq!(normalize_scroll_delta(120_i32, true), 120);
-        assert_eq!(normalize_scroll_delta(120_i32, false), -120);
+    fn scroll_delta_obeys_opt_in_and_natural_scrolling_for_both_numeric_types() {
+        for &(opt_in, natural, input, expected) in &[
+            (false, false, 12.5_f64, 12.5_f64),
+            (false, true, 12.5, 12.5),
+            (true, false, 12.5, -12.5),
+            (true, true, 12.5, 12.5),
+            (false, false, -12.5, -12.5),
+            (false, true, -12.5, -12.5),
+            (true, false, -12.5, 12.5),
+            (true, true, -12.5, -12.5),
+            (false, false, 0.0, 0.0),
+            (false, true, 0.0, 0.0),
+            (true, false, 0.0, 0.0),
+            (true, true, 0.0, 0.0),
+        ] {
+            assert_eq!(normalize_scroll_delta(input, opt_in, natural), expected);
+        }
+
+        for &(opt_in, natural, input, expected) in &[
+            (false, false, 120_i32, 120_i32),
+            (false, true, 120, 120),
+            (true, false, 120, -120),
+            (true, true, 120, 120),
+            (false, false, -120, -120),
+            (false, true, -120, -120),
+            (true, false, -120, 120),
+            (true, true, -120, -120),
+            (false, false, 0, 0),
+            (false, true, 0, 0),
+            (true, false, 0, 0),
+            (true, true, 0, 0),
+        ] {
+            assert_eq!(normalize_scroll_delta(input, opt_in, natural), expected);
+        }
     }
 }

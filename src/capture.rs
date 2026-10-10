@@ -78,6 +78,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        options: input_capture::CaptureOptions,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -85,6 +86,7 @@ impl Capture {
         let capture_task = CaptureTask {
             active_client: None,
             backend,
+            options,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
             conn,
@@ -169,6 +171,7 @@ macro_rules! debounce {
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
+    options: input_capture::CaptureOptions,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
@@ -234,7 +237,7 @@ impl CaptureTask {
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
         /* allow cancelling capture request */
         let mut capture = tokio::select! {
-            r = InputCapture::new(self.backend) => r?,
+            r = InputCapture::with_options(self.backend, self.options) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
 

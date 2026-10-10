@@ -6,6 +6,11 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# Optional macOS sender behavior. Reverses both scroll axes only when Natural
+# Scrolling is disabled. This applies to all peers used by this Mac sender.
+# Restart lan-mouse after changing this option.
+# macos_scroll_invert_when_natural_off = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]

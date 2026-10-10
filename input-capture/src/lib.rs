@@ -35,6 +35,14 @@ mod dummy;
 
 pub type CaptureHandle = u64;
 
+/// Optional behavior settings for input-capture backends.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CaptureOptions {
+    /// On macOS, invert both scroll axes when Natural Scrolling is disabled.
+    /// This is opt-in because it affects every peer reached by this sender.
+    pub macos_scroll_invert_when_natural_off: bool,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
@@ -191,7 +199,15 @@ impl InputCapture {
 
     /// creates a new [`InputCapture`]
     pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend).await?;
+        Self::with_options(backend, CaptureOptions::default()).await
+    }
+
+    /// Create a new [`InputCapture`] with explicit backend options.
+    pub async fn with_options(
+        backend: Option<Backend>,
+        options: CaptureOptions,
+    ) -> Result<Self, CaptureCreationError> {
+        let capture = create(backend, options).await?;
         Ok(Self {
             capture,
             id_map: Default::default(),
@@ -293,6 +309,7 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
 async fn create_backend(
     backend: Backend,
+    _options: CaptureOptions,
 ) -> Result<
     Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
     CaptureCreationError,
@@ -307,19 +324,20 @@ async fn create_backend(
         #[cfg(windows)]
         Backend::Windows => Ok(Box::new(windows::WindowsInputCapture::new())),
         #[cfg(target_os = "macos")]
-        Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new().await?)),
+        Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new(_options).await?)),
         Backend::Dummy => Ok(Box::new(dummy::DummyInputCapture::new())),
     }
 }
 
 async fn create(
     backend: Option<Backend>,
+    options: CaptureOptions,
 ) -> Result<
     Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
     CaptureCreationError,
 > {
     if let Some(backend) = backend {
-        let b = create_backend(backend).await;
+        let b = create_backend(backend, options).await;
         if b.is_ok() {
             log::info!("using capture backend: {backend}");
         }
@@ -338,7 +356,7 @@ async fn create(
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ] {
-        match create_backend(backend).await {
+        match create_backend(backend, options).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
                 return Ok(b);

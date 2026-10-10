@@ -69,6 +69,7 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    macos_scroll_invert_when_natural_off: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -87,6 +88,14 @@ impl ConfigToml {
     fn new(path: &Path) -> Result<ConfigToml, ConfigError> {
         let config = fs::read_to_string(path)?;
         Ok(toml::from_str::<_>(&config)?)
+    }
+
+    fn capture_options(&self) -> input_capture::CaptureOptions {
+        input_capture::CaptureOptions {
+            macos_scroll_invert_when_natural_off: self
+                .macos_scroll_invert_when_natural_off
+                .unwrap_or(false),
+        }
     }
 }
 
@@ -465,6 +474,14 @@ impl Config {
             .or(self.config_toml.as_ref().and_then(|c| c.capture_backend))
     }
 
+    /// Explicit input-capture behavior options from the config file.
+    pub fn capture_options(&self) -> input_capture::CaptureOptions {
+        self.config_toml
+            .as_ref()
+            .map(ConfigToml::capture_options)
+            .unwrap_or_default()
+    }
+
     /// optional input-emulation backend override
     pub fn emulation_backend(&self) -> Option<EmulationBackend> {
         self.args
@@ -582,5 +599,28 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigToml;
+    use input_capture::CaptureOptions;
+
+    #[test]
+    fn macos_scroll_option_defaults_to_disabled_and_respects_explicit_values() {
+        for (config_text, expected) in [
+            ("", false),
+            ("macos_scroll_invert_when_natural_off = false", false),
+            ("macos_scroll_invert_when_natural_off = true", true),
+        ] {
+            let config: ConfigToml = toml::from_str(config_text).unwrap();
+            assert_eq!(
+                config.capture_options(),
+                CaptureOptions {
+                    macos_scroll_invert_when_natural_off: expected,
+                }
+            );
+        }
     }
 }

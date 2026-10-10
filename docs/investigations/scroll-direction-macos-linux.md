@@ -59,18 +59,27 @@ without a test using this Mac's setting and both axes.
   (Natural Scrolling OFF). That is relevant because upstream reports disagree
   about behavior across preference states.
 
-## Candidate change and test plan
+## Candidate implementation and runtime evidence
 
-The user wants content to move in the same direction on Mac and Linux. macOS
-reports `com.apple.swipescrolldirection=0` (Natural Scrolling OFF). The task
-branch now contains a candidate that reads this preference and flips the sign
-of both axes for both continuous and discrete captured events only when Natural
-Scrolling is OFF. If enabled, it preserves the event-tap values. The preference
-is cached for the process lifetime; changing it requires restarting Lan Mouse.
+The first reviewed test candidate (`77116b5`) unconditionally applied the
+Natural Scrolling rule: preserve captured signs when ON and reverse them when
+OFF. The user tested that candidate with Natural Scrolling OFF on Mac→Linux and
+reported that scrolling worked as expected. This is a user-reported positive
+result; it does not establish separate axis/delta measurements, Natural
+Scrolling ON behavior, or behavior with other receiver types. That candidate
+was temporary and was removed; production `c7cfb1f` was restored afterward.
 
-A focused unit test covers the sign rule for floating continuous deltas and
-integer discrete deltas. A paired runtime check is still required for vertical
-and horizontal input on this device, keeping continuous trackpad/Magic Mouse
-input distinct from discrete wheel input when both are available. The Mac and
-Linux installed applications remain on personal release `c7cfb1f` until the
-candidate is reviewed and coordinated for testing.
+To preserve existing behavior outside that tested scenario, the follow-up
+candidate uses the opt-in config setting
+`macos_scroll_invert_when_natural_off` (default `false`). When enabled, it
+reverses both axes for continuous and discrete events only if Natural Scrolling
+is OFF. The preference is cached when the first scroll event is processed;
+capture options are read when capture starts, so changing either setting
+requires restarting Lan Mouse. The setting affects every peer used by the Mac
+sender and is not Linux-specific. Natural Scrolling ON and other receiver types
+remain unvalidated.
+
+The new configuration routing and opt-in behavior require exact-commit review,
+package validation on Mac and Linux, and one short runtime pass with the option
+enabled. The earlier positive user report applies only to candidate `77116b5`,
+not automatically to this follow-up candidate.
