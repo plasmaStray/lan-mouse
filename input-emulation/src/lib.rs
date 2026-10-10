@@ -17,6 +17,9 @@ mod x11;
 #[cfg(wlroots)]
 mod wlroots;
 
+#[cfg(wlroots)]
+pub mod keyboard_state;
+
 #[cfg(rdp)]
 mod xdg_desktop_portal;
 
@@ -238,3 +241,6 @@ trait Emulation: Send {
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
 }
+
+#[cfg(all(test, wlroots))]
+mod keyboard_state_routing_tests;
