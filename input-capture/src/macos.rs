@@ -8,6 +8,9 @@ use core_foundation::{
     runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes},
     string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
 };
+use core_foundation_sys::preferences::{
+    CFPreferencesGetAppBooleanValue, kCFPreferencesCurrentApplication,
+};
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
     display::{CGDisplay, CGPoint},
@@ -425,6 +428,7 @@ fn get_events(
             })))
         }
         CGEventType::ScrollWheel => {
+            let natural_scrolling = natural_scrolling_enabled();
             if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
                 let v =
                     ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
@@ -434,14 +438,14 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 0, // Vertical
-                        value: v as f64,
+                        value: normalize_scroll_delta(v as f64, natural_scrolling),
                     })));
                 }
                 if h != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 1, // Horizontal
-                        value: h as f64,
+                        value: normalize_scroll_delta(h as f64, natural_scrolling),
                     })));
                 }
             } else {
@@ -454,7 +458,10 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 0, // Vertical
-                            value: V120_STEPS_PER_LINE * v as i32,
+                            value: normalize_scroll_delta(
+                                V120_STEPS_PER_LINE * v as i32,
+                                natural_scrolling,
+                            ),
                         },
                     )));
                 }
@@ -462,7 +469,10 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 1, // Horizontal
-                            value: V120_STEPS_PER_LINE * h as i32,
+                            value: normalize_scroll_delta(
+                                V120_STEPS_PER_LINE * h as i32,
+                                natural_scrolling,
+                            ),
                         },
                     )));
                 }
@@ -471,6 +481,43 @@ fn get_events(
         _ => (),
     }
     Ok(())
+}
+
+/// macOS has already applied its Natural Scrolling preference by the time a
+/// scroll event reaches this Session tap. Linux/Wayland receivers do not apply
+/// the Mac preference, so invert the captured sign only when Natural Scrolling
+/// is disabled to preserve the content-motion direction seen locally on Mac.
+fn natural_scrolling_enabled() -> bool {
+    static NATURAL_SCROLLING_ENABLED: OnceLock<bool> = OnceLock::new();
+    *NATURAL_SCROLLING_ENABLED.get_or_init(read_natural_scrolling_preference)
+}
+
+fn read_natural_scrolling_preference() -> bool {
+    let key = CString::new("com.apple.swipescrolldirection").unwrap();
+    let key = unsafe {
+        CFStringCreateWithCString(kCFAllocatorDefault, key.as_ptr(), kCFStringEncodingUTF8)
+    };
+    if key.is_null() {
+        return true;
+    }
+
+    let mut has_valid_value = 0;
+    let enabled = unsafe {
+        CFPreferencesGetAppBooleanValue(key, kCFPreferencesCurrentApplication, &mut has_valid_value)
+            != 0
+    };
+    unsafe { CFRelease(key as _) };
+
+    // macOS defaults Natural Scrolling to on. Preserve the input sign if the
+    // preference cannot be read rather than guessing that it is disabled.
+    if has_valid_value != 0 { enabled } else { true }
+}
+
+fn normalize_scroll_delta<T>(value: T, natural_scrolling: bool) -> T
+where
+    T: std::ops::Neg<Output = T>,
+{
+    if natural_scrolling { value } else { -value }
 }
 
 fn create_event_tap<'a>(
@@ -971,7 +1018,10 @@ bitflags! {
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureModifiers, MAC_VK_LEFT_OPTION, MAC_VK_RIGHT_OPTION, OptionKeyState, XMods};
+    use super::{
+        CaptureModifiers, MAC_VK_LEFT_OPTION, MAC_VK_RIGHT_OPTION, OptionKeyState, XMods,
+        normalize_scroll_delta,
+    };
     use input_event::KeyboardEvent;
 
     #[test]
@@ -1024,5 +1074,13 @@ mod tests {
                 group: 0,
             }
         );
+    }
+
+    #[test]
+    fn scroll_delta_preserves_natural_scrolling_and_inverts_classic_scrolling() {
+        assert_eq!(normalize_scroll_delta(12.5_f64, true), 12.5);
+        assert_eq!(normalize_scroll_delta(12.5_f64, false), -12.5);
+        assert_eq!(normalize_scroll_delta(120_i32, true), 120);
+        assert_eq!(normalize_scroll_delta(120_i32, false), -120);
     }
 }
