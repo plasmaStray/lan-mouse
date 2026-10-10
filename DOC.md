@@ -5,6 +5,16 @@
 Each instance of lan-mouse can emit and receive events, where
 an event is either a mouse or keyboard event for now.
 
+#### macOS scroll direction
+
+macOS capture normalizes vertical and horizontal scroll deltas to match the
+content-motion direction configured on the Mac. With Natural Scrolling enabled,
+macOS has already adjusted the captured delta and lan-mouse preserves it. With
+Natural Scrolling disabled, lan-mouse reverses the captured delta. This applies
+to both continuous scroll input and discrete wheel input. The preference is
+read once when the process first handles a scroll event; restart lan-mouse after
+changing the macOS setting. Other capture backends are unchanged.
+
 The general Architecture is shown in the following flow chart:
 ```mermaid
 graph TD
