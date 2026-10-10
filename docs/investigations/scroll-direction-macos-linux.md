@@ -79,7 +79,18 @@ requires restarting Lan Mouse. The setting affects every peer used by the Mac
 sender and is not Linux-specific. Natural Scrolling ON and other receiver types
 remain unvalidated.
 
-The new configuration routing and opt-in behavior require exact-commit review,
-package validation on Mac and Linux, and one short runtime pass with the option
-enabled. The earlier positive user report applies only to candidate `77116b5`,
-not automatically to this follow-up candidate.
+The opt-in follow-up was reviewed on exact source commit `bd37656c` and passed
+the affected package validation on Mac and Linux. Linux builds exclude the
+macOS-only capture code; the Mac suite covers that code. For the bounded
+configuration-routing pass, the Mac ran the `bd37656c` test app with a
+temporary config copy containing
+`macos_scroll_invert_when_natural_off = true`; the user's config was not
+changed. The Mac startup confirmed the exact config path, CGEvent tap, MacOS
+capture backend, and Accessibility authorization. The Linux PC remained on
+production `c7cfb1f`; PC journal evidence confirmed the peer session and
+repeated entry/release events. The user reported that scrolling moved as
+expected during this wheel-only Mac→Linux trial. This is a user-reported
+positive result for the opt-in OFF scenario and does not provide separate
+axis/direction measurements, Natural Scrolling ON behavior, trackpad behavior,
+or behavior with other receiver types. The Mac test app was still active at
+the time of this report; restoring production `c7cfb1f` is pending.
