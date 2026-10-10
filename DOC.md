@@ -7,11 +7,12 @@ an event is either a mouse or keyboard event for now.
 
 #### macOS scroll direction
 
-macOS capture normalizes vertical and horizontal scroll deltas to match the
-content-motion direction configured on the Mac. With Natural Scrolling enabled,
-macOS has already adjusted the captured delta and lan-mouse preserves it. With
-Natural Scrolling disabled, lan-mouse reverses the captured delta. This applies
-to both continuous scroll input and discrete wheel input. The preference is
+The current macOS capture candidate applies the same sign rule to vertical and
+horizontal deltas in continuous and discrete scroll events: it preserves the
+captured sign with Natural Scrolling enabled and reverses it when disabled. The
+intent is to match the source Mac's content-motion direction on a Linux peer.
+The current validation scope is Natural Scrolling OFF for Mac-to-Linux; the ON
+setting and other receiver types still need verification. The preference is
 read once when the process first handles a scroll event; restart lan-mouse after
 changing the macOS setting. Other capture backends are unchanged.
 
