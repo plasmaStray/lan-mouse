@@ -11,6 +11,10 @@ port = 4242
 # Restart lan-mouse after changing this option.
 # macos_scroll_invert_when_natural_off = true
 
+# Optional macOS sender behavior. Reverse scroll axes when Natural Scrolling is off.
+# Restart lan-mouse after changing this setting.
+# macos_scroll_invert_when_natural_off = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]

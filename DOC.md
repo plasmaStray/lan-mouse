@@ -5,21 +5,6 @@
 Each instance of lan-mouse can emit and receive events, where
 an event is either a mouse or keyboard event for now.
 
-#### macOS scroll direction
-
-The optional macOS sender setting `macos_scroll_invert_when_natural_off` defaults
-to `false`, preserving existing scroll signs. When set to `true`, it reverses
-both vertical and horizontal deltas for continuous and discrete scroll events
-only when macOS Natural Scrolling is disabled. With Natural Scrolling enabled,
-the captured signs are preserved. This option applies to every peer reached by
-the Mac sender; it is not Linux-specific. It is intended to match content motion
-for the validated Mac-to-Linux setup, but Natural Scrolling ON and other
-receiver types have not been validated. Non-macOS capture backends ignore it.
-The option is read when capture starts and is not hot-reloaded; restart
-lan-mouse after changing it. When this option is enabled, the macOS Natural
-Scrolling preference is cached when the first scroll event is processed, so
-restart after changing that system setting as well.
-
 The general Architecture is shown in the following flow chart:
 ```mermaid
 graph TD
@@ -49,14 +34,6 @@ the standardized event format.
 ### Dispatcher
 The dispatcher component takes events from the event receiver and passes them
 to the correct backend corresponding to the type of client.
-
-### Capture Protocol State
-`lan-mouse-proto::capture::CaptureProtocol` owns the sender-side state for one
-capture session. `begin()` starts a fresh session in the waiting-for-ack state,
-and `release()` ends it and discards any pending modifier snapshot. While waiting
-for the peer's ACK, the protocol retains the latest modifier snapshot; after an
-ACK from the active peer, it returns that snapshot for sending before normal
-input events continue. ACKs from inactive or stale peers are ignored.
 
 
 ## Requests
@@ -98,7 +75,17 @@ This ensures that
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
 
+### Entering and leaving a device
+Events are sent over UDP, so any of them can get lost. In addition, some input is still on
+its way when a device is left. To tell this input apart from that of a new entry, the
+sending device numbers its entries:
 
+- The sender sends `Enter` with the next number, directly followed by input.
+- The receiver releases its own capture and accepts input until the entry is over, i.e. until
+the sender sends `Leave` or the cursor returns to the sender, in which case the receiver sends `Leave`.
+- Any other input is ignored and answered with a `Leave` that contains the number of the last entry
+the receiver knows about. If this is the current one, the sender releases its capture. Otherwise the
+`Enter` got lost and the sender repeats it.
 
 ## wlroots virtual keyboard state
 
@@ -123,3 +110,7 @@ inputs serialize access through a mutex. Entry inference covers the standard
 physical modifier keys, rather than arbitrary custom keys used as modifiers.
 The current virtual keyboard retains its initial keymap for its lifetime, as
 before; live keymap replacement is outside this change.
+
+The optional top-level `macos_scroll_invert_when_natural_off` setting in
+`config.toml` defaults to false. When enabled, it reverses the upstream
+macOS scroll normalization for events with Natural Scrolling off.

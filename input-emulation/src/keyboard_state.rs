@@ -52,9 +52,9 @@ impl KeyboardState {
             Linux::KeyLeftCtrl,
             Linux::KeyRightCtrl,
             Linux::KeyLeftAlt,
-            Linux::KeyRightalt,
+            Linux::KeyRightAlt,
             Linux::KeyLeftMeta,
-            Linux::KeyRightmeta,
+            Linux::KeyRightMeta,
         ] {
             let key = code as u32;
             let mut probe = xkb::State::new(&keymap);

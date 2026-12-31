@@ -45,7 +45,7 @@ fn emulation() -> (InputEmulation, Arc<Mutex<Vec<KeyboardEvent>>>) {
         InputEmulation {
             emulation: Box::new(backend),
             handles: HashSet::new(),
-            pressed_keys: HashMap::new(),
+            pressed: HashMap::new(),
         },
         requests,
     )

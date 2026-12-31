@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Display,
-    mem::swap,
+    sync::{Arc, Mutex},
     task::{Poll, ready},
 };
 
@@ -12,8 +12,10 @@ use futures_core::Stream;
 use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
+pub use proxy::{CaptureProxyEvent, InputCaptureProxy};
 
 pub mod error;
+mod proxy;
 
 #[cfg(libei)]
 mod libei;
@@ -35,11 +37,9 @@ mod dummy;
 
 pub type CaptureHandle = u64;
 
-/// Optional behavior settings for input-capture backends.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CaptureOptions {
-    /// On macOS, invert both scroll axes when Natural Scrolling is disabled.
-    /// This is opt-in because it affects every peer reached by this sender.
+    /// Preserve the optional macOS scroll behavior for Natural Scrolling off.
     pub macos_scroll_invert_when_natural_off: bool,
 }
 
@@ -49,6 +49,9 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// The capture ended without being released, e.g. because the compositor
+    /// did not lock the pointer. Pressed keys may still have to be released.
+    End,
 }
 
 impl Display for CaptureEvent {
@@ -56,6 +59,7 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::End => write!(f, "end capture"),
         }
     }
 }
@@ -135,7 +139,18 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    /// currently active capture (if any)
+    active: Option<Position>,
 }
+
+/// identifies the window that portal dialogs are attached to
+#[cfg(libei)]
+pub use ashpd::WindowIdentifierType as WindowIdentifier;
+
+/// no portal backend available -> there is never a window to attach to
+#[cfg(not(libei))]
+#[derive(Clone, Debug)]
+pub enum WindowIdentifier {}
 
 impl InputCapture {
     /// create a new client with the given id
@@ -153,6 +168,10 @@ impl InputCapture {
         }
     }
 
+    pub fn active_pos(&self) -> Option<Position> {
+        self.active
+    }
+
     /// destroy the client with the given id, if it exists
     pub async fn destroy(&mut self, id: CaptureHandle) -> Result<(), CaptureError> {
         let pos = self
@@ -163,6 +182,7 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
+        self.pending.retain(|&(i, _)| i != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
@@ -175,7 +195,9 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
+        self.active.take();
         self.pressed_keys.clear();
+        self.pending.clear();
         self.capture.release().await
     }
 
@@ -198,17 +220,21 @@ impl InputCapture {
     }
 
     /// creates a new [`InputCapture`]
-    pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
-        Self::with_options(backend, CaptureOptions::default()).await
+    pub async fn new(
+        backend: Option<Backend>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, CaptureCreationError> {
+        Self::with_options(backend, window_identifier, CaptureOptions::default()).await
     }
 
-    /// Create a new [`InputCapture`] with explicit backend options.
     pub async fn with_options(
         backend: Option<Backend>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         options: CaptureOptions,
     ) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend, options).await?;
+        let capture = create(backend, window_identifier, options).await?;
         Ok(Self {
+            active: None,
             capture,
             id_map: Default::default(),
             pending: Default::default(),
@@ -244,49 +270,41 @@ impl Stream for InputCapture {
             return Poll::Ready(Some(Ok(e)));
         }
 
-        // ready
-        let event = ready!(self.capture.poll_next_unpin(cx));
+        loop {
+            // ready
+            let event = ready!(self.capture.poll_next_unpin(cx));
 
-        // stream closed
-        let event = match event {
-            Some(e) => e,
-            None => return Poll::Ready(None),
-        };
+            // stream closed
+            let event = match event {
+                Some(e) => e,
+                None => return Poll::Ready(None),
+            };
 
-        // error occurred
-        let (pos, event) = match event {
-            Ok(e) => e,
-            Err(e) => return Poll::Ready(Some(Err(e))),
-        };
+            // error occurred
+            let (pos, event) = match event {
+                Ok(e) => e,
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            };
 
-        // handle key presses
-        if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
-            self.update_pressed_keys(key, state);
-        }
-
-        let len = self
-            .position_map
-            .get(&pos)
-            .map(|ids| ids.len())
-            .unwrap_or(0);
-
-        match len {
-            0 => Poll::Pending,
-            1 => Poll::Ready(Some(Ok((
-                self.position_map.get(&pos).expect("no id")[0],
-                event,
-            )))),
-            _ => {
-                let mut position_map = HashMap::new();
-                swap(&mut self.position_map, &mut position_map);
-                {
-                    for &id in position_map.get(&pos).expect("position") {
-                        self.pending.push_back((id, event));
-                    }
+            match event {
+                // note active capture
+                CaptureEvent::Begin => self.active = Some(pos),
+                // backends may still have queued events when the capture is released
+                CaptureEvent::Input(_) | CaptureEvent::End if self.active.is_none() => continue,
+                // handle key presses
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
+                    self.update_pressed_keys(key, state)
                 }
-                swap(&mut self.position_map, &mut position_map);
+                CaptureEvent::Input(_) => {}
+                CaptureEvent::End => self.active = None,
+            }
 
-                Poll::Ready(Some(Ok(self.pending.pop_front().expect("event"))))
+            // every capture at this position receives the event
+            let this = &mut *self;
+            let ids = this.position_map.get(&pos).into_iter().flatten();
+            this.pending.extend(ids.map(|&id| (id, event)));
+            if let Some(e) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(e)));
             }
         }
     }
@@ -309,14 +327,14 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
 async fn create_backend(
     backend: Backend,
+    _window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     _options: CaptureOptions,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+) -> Result<Box<dyn Capture>, CaptureCreationError> {
     match backend {
         #[cfg(libei)]
-        Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
+        Backend::InputCapturePortal => Ok(Box::new(
+            libei::LibeiInputCapture::new(_window_identifier).await?,
+        )),
         #[cfg(layer_shell)]
         Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new()?)),
         #[cfg(x11)]
@@ -331,13 +349,11 @@ async fn create_backend(
 
 async fn create(
     backend: Option<Backend>,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     options: CaptureOptions,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+) -> Result<Box<dyn Capture>, CaptureCreationError> {
     if let Some(backend) = backend {
-        let b = create_backend(backend, options).await;
+        let b = create_backend(backend, window_identifier, options).await;
         if b.is_ok() {
             log::info!("using capture backend: {backend}");
         }
@@ -356,7 +372,7 @@ async fn create(
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ] {
-        match create_backend(backend, options).await {
+        match create_backend(backend, window_identifier.clone(), options).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
                 return Ok(b);
@@ -366,4 +382,123 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::Pin, task::Context, time::Duration};
+    use tokio::{
+        sync::mpsc,
+        task::{LocalSet, spawn_local},
+        time::timeout,
+    };
+
+    struct TestCapture(mpsc::Receiver<(Position, CaptureEvent)>);
+
+    impl Stream for TestCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|e| e.map(Ok))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for TestCapture {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn event_without_capture_does_not_stall_the_stream() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Right).await.unwrap();
+        capture.destroy(1).await.unwrap();
+
+        // still queued by the backend when the capture was destroyed
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let test = async {
+            // in its own task, so that only the stream can wake it
+            let next = spawn_local(async move { capture.next().await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send((Position::Right, CaptureEvent::Begin))
+                .await
+                .unwrap();
+            let event = timeout(Duration::from_secs(1), next).await;
+            let event = event.expect("stalled").unwrap().unwrap().unwrap();
+            assert_eq!(event, (2, CaptureEvent::Begin));
+        };
+        LocalSet::new().run_until(test).await;
+    }
+
+    #[tokio::test]
+    async fn only_input_after_a_release_is_ignored() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Top).await.unwrap();
+        let key = |state| {
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: scancode::Linux::KeyA as u32,
+                state,
+            }))
+        };
+
+        // macOS may report a second position in a corner, but keep the first one
+        for event in [
+            (Position::Left, CaptureEvent::Begin),
+            (Position::Top, CaptureEvent::Begin),
+            (Position::Left, key(1)),
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        for expected in [
+            (1, CaptureEvent::Begin),
+            (2, CaptureEvent::Begin),
+            (1, key(1)),
+        ] {
+            let event = timeout(Duration::from_secs(1), capture.next()).await;
+            assert_eq!(event.expect("ignored").unwrap().unwrap(), expected);
+        }
+        assert!(capture.keys_pressed(&[scancode::Linux::KeyA]));
+
+        capture.release().await.unwrap();
+        tx.send((Position::Left, key(0))).await.unwrap();
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), capture.next()).await;
+        let expected = (1, CaptureEvent::Begin);
+        assert_eq!(event.expect("stalled").unwrap().unwrap(), expected);
+    }
 }

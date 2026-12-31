@@ -1,6 +1,4 @@
-use super::{
-    Capture, CaptureError, CaptureEvent, CaptureOptions, Position, error::MacosCaptureCreationError,
-};
+use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -10,14 +8,11 @@ use core_foundation::{
     runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes},
     string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
 };
-use core_foundation_sys::preferences::{
-    CFPreferencesGetAppBooleanValue, kCFPreferencesCurrentApplication,
-};
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
     display::{CGDisplay, CGPoint},
     event::{
-        CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+        CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
     },
     event_source::{CGEventSource, CGEventSourceStateID},
@@ -63,7 +58,6 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: CaptureModifiers,
-    /// Opt-in scroll sign normalization for macOS Natural Scrolling off.
     scroll_invert_when_natural_off: bool,
 }
 
@@ -141,13 +135,12 @@ enum ProducerEvent {
     Release,
     Create(Position),
     Destroy(Position),
-    Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
 }
 
 impl InputCaptureState {
-    fn new(options: CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
+    fn new(options: super::CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
         let mut res = Self {
             active_clients: Lazy::new(HashSet::new),
             current_pos: None,
@@ -165,11 +158,22 @@ impl InputCaptureState {
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
 
+        // The cursor can rest exactly on the left / top bound, so the motion
+        // must also point towards the barrier. Otherwise moving along the
+        // edge would count as crossing it.
         for &position in self.active_clients.iter() {
-            if (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
-                || (position == Position::Right && (location.x + relative_x) >= self.bounds.xmax)
-                || (position == Position::Top && (location.y + relative_y) <= self.bounds.ymin)
-                || (position == Position::Bottom && (location.y + relative_y) >= self.bounds.ymax)
+            if (position == Position::Left
+                && relative_x < 0.0
+                && (location.x + relative_x) <= self.bounds.xmin)
+                || (position == Position::Right
+                    && relative_x > 0.0
+                    && (location.x + relative_x) >= self.bounds.xmax)
+                || (position == Position::Top
+                    && relative_y < 0.0
+                    && (location.y + relative_y) <= self.bounds.ymin)
+                || (position == Position::Bottom
+                    && relative_y > 0.0
+                    && (location.y + relative_y) >= self.bounds.ymax)
             {
                 log::debug!("Crossed barrier into position: {position:?}");
                 return Some(position);
@@ -194,8 +198,19 @@ impl InputCaptureState {
         Ok(())
     }
 
-    /// start the input capture by
+    /// Start the input capture by hiding the cursor and keeping it at the edge.
+    ///
+    /// Takes effect immediately, so that the next event is already captured
+    /// instead of being checked for crossing a (possibly different) barrier.
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+        self.hide_cursor()?;
+        self.current_pos = Some(position);
+        // not updated while nothing is captured, e.g. when the keys of the
+        // release bind are released
+        let flags = pressed_modifiers(event);
+        self.modifier_state.depressed =
+            (flags & !XMods::Mod1Mask) | self.modifier_state.options.modifiers();
+        self.modifier_state.locked = flags & XMods::LockMask;
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -234,12 +249,6 @@ impl InputCaptureState {
                 if self.current_pos.is_some() {
                     self.show_cursor()?;
                     self.current_pos = None;
-                }
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
                 }
             }
             ProducerEvent::Create(p) => {
@@ -284,6 +293,28 @@ impl InputCaptureState {
     }
 }
 
+/// the modifiers that are held or locked at the time of the event
+fn pressed_modifiers(ev: &CGEvent) -> XMods {
+    let cg_flags = ev.get_flags();
+    let mut depressed = XMods::empty();
+    if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
+        depressed |= XMods::ShiftMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
+        depressed |= XMods::ControlMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        depressed |= XMods::Mod1Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
+        depressed |= XMods::Mod4Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
+        depressed |= XMods::LockMask;
+    }
+    depressed
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -291,12 +322,26 @@ fn get_events(
     modifier_state: &mut CaptureModifiers,
     scroll_invert_when_natural_off: bool,
 ) -> Result<(), CaptureError> {
+    /// Send the device's motion before pointer speed and acceleration: the
+    /// receiving machine applies its own, as it does for a local mouse.
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
-        PointerEvent::Motion {
-            time: 0,
-            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
-            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
-        }
+        // kCGEventUnacceleratedPointerMovementX/Y (macOS 10.15.1+), not in the
+        // core-graphics crate.
+        const UNACCELERATED_POINTER_MOVEMENT_X: CGEventField = 170;
+        const UNACCELERATED_POINTER_MOVEMENT_Y: CGEventField = 171;
+        let dx = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_X);
+        let dy = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_Y);
+        let (dx, dy) = if dx != 0 || dy != 0 {
+            (dx as f64, dy as f64)
+        } else {
+            // Older macOS, or an event without device motion (synthetic):
+            // the accelerated delta is all there is.
+            (
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            )
+        };
+        PointerEvent::Motion { time: 0, dx, dy }
     }
 
     fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
@@ -434,53 +479,52 @@ fn get_events(
             })))
         }
         CGEventType::ScrollWheel => {
-            let natural_scrolling = if scroll_invert_when_natural_off {
-                natural_scrolling_enabled()
+            // macOS scroll deltas use the opposite sign convention
+            // from evdev when Natural Scrolling is OFF. When it is ON
+            // the system already negates the deltas, matching evdev.
+            // Field 137 = isDirectionInvertedFromDevice (non-zero when
+            // Natural Scrolling is active).
+            const DIRECTION_INVERTED_FROM_DEVICE: CGEventField = 137;
+            let natural = ev.get_integer_value_field(DIRECTION_INVERTED_FROM_DEVICE) != 0;
+            let sign: i64 = if natural { 1 } else { -1 };
+            let sign = if scroll_invert_when_natural_off && !natural {
+                -sign
             } else {
-                true
+                sign
             };
+
             if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
-                let v =
-                    ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
-                let h =
-                    ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
+                let v = -sign
+                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
+                let h = -sign
+                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 0, // Vertical
-                        value: normalize_scroll_delta(
-                            v as f64,
-                            scroll_invert_when_natural_off,
-                            natural_scrolling,
-                        ),
+                        value: v as f64,
                     })));
                 }
                 if h != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 1, // Horizontal
-                        value: normalize_scroll_delta(
-                            h as f64,
-                            scroll_invert_when_natural_off,
-                            natural_scrolling,
-                        ),
+                        value: h as f64,
                     })));
                 }
             } else {
                 // line based scrolling
                 const LINES_PER_STEP: i32 = 3;
                 const V120_STEPS_PER_LINE: i32 = 120 / LINES_PER_STEP;
-                let v = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-                let h = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
+                let v =
+                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+                let h =
+                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 0, // Vertical
-                            value: normalize_scroll_delta(
-                                V120_STEPS_PER_LINE * v as i32,
-                                scroll_invert_when_natural_off,
-                                natural_scrolling,
-                            ),
+                            value: V120_STEPS_PER_LINE * v as i32,
                         },
                     )));
                 }
@@ -488,11 +532,7 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 1, // Horizontal
-                            value: normalize_scroll_delta(
-                                V120_STEPS_PER_LINE * h as i32,
-                                scroll_invert_when_natural_off,
-                                natural_scrolling,
-                            ),
+                            value: V120_STEPS_PER_LINE * h as i32,
                         },
                     )));
                 }
@@ -501,46 +541,6 @@ fn get_events(
         _ => (),
     }
     Ok(())
-}
-
-/// macOS has already applied its Natural Scrolling preference by the time a
-/// scroll event reaches this Session tap. The opt-in inverts only when Natural
-/// Scrolling is disabled; otherwise the captured sign is preserved.
-fn natural_scrolling_enabled() -> bool {
-    static NATURAL_SCROLLING_ENABLED: OnceLock<bool> = OnceLock::new();
-    *NATURAL_SCROLLING_ENABLED.get_or_init(read_natural_scrolling_preference)
-}
-
-fn read_natural_scrolling_preference() -> bool {
-    let key = CString::new("com.apple.swipescrolldirection").unwrap();
-    let key = unsafe {
-        CFStringCreateWithCString(kCFAllocatorDefault, key.as_ptr(), kCFStringEncodingUTF8)
-    };
-    if key.is_null() {
-        return true;
-    }
-
-    let mut has_valid_value = 0;
-    let enabled = unsafe {
-        CFPreferencesGetAppBooleanValue(key, kCFPreferencesCurrentApplication, &mut has_valid_value)
-            != 0
-    };
-    unsafe { CFRelease(key as _) };
-
-    // macOS defaults Natural Scrolling to on. Preserve the input sign if the
-    // preference cannot be read rather than guessing that it is disabled.
-    if has_valid_value != 0 { enabled } else { true }
-}
-
-fn normalize_scroll_delta<T>(value: T, invert_when_natural_off: bool, natural_scrolling: bool) -> T
-where
-    T: std::ops::Neg<Output = T>,
-{
-    if invert_when_natural_off && !natural_scrolling {
-        -value
-    } else {
-        value
-    }
 }
 
 fn create_event_tap<'a>(
@@ -618,9 +618,10 @@ fn create_event_tap<'a>(
             // notify the producer loop so the service can tear
             // down cleanly.
             log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
+            if let Some(pos) = state.current_pos.take() {
                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
-                state.current_pos = None;
+                // fails if the capture was already dropped, then nobody needs the event
+                let _ = event_tx.blocking_send((pos, CaptureEvent::End));
             }
             notify_tx
                 .blocking_send(ProducerEvent::EventTapDisabled)
@@ -633,13 +634,13 @@ fn create_event_tap<'a>(
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
-            let scroll_invert_when_natural_off = state.scroll_invert_when_natural_off;
+            let scroll_invert = state.scroll_invert_when_natural_off;
             get_events(
                 &event_type,
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
-                scroll_invert_when_natural_off,
+                scroll_invert,
             )
             .unwrap_or_else(|e| {
                 log::error!("Failed to get events: {e}");
@@ -656,17 +657,13 @@ fn create_event_tap<'a>(
                 state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
             }
         } else if matches!(event_type, CGEventType::FlagsChanged) {
-            // Keep modifier state current while input remains on the Mac. A
-            // modifier may be released locally after capture ends; missing
-            // that event would leave stale state for the next capture.
-            get_events(
+            let _ = get_events(
                 &event_type,
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
                 false,
-            )
-            .unwrap_or_else(|e| log::error!("Failed to update local modifier state: {e}"));
+            );
         } else if matches!(event_type, CGEventType::MouseMoved) {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
@@ -678,9 +675,6 @@ fn create_event_tap<'a>(
                 res_events.push(CaptureEvent::Input(Event::Keyboard(
                     state.modifier_state.event(),
                 )));
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
             }
         }
 
@@ -811,7 +805,7 @@ pub struct MacOSInputCapture {
 }
 
 impl MacOSInputCapture {
-    pub async fn new(options: CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
+    pub async fn new(options: super::CaptureOptions) -> Result<Self, MacosCaptureCreationError> {
         request_macos_capture_permissions()?;
 
         let state = Arc::new(Mutex::new(InputCaptureState::new(options)?));
@@ -1043,13 +1037,9 @@ bitflags! {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        CaptureModifiers, MAC_VK_LEFT_OPTION, MAC_VK_RIGHT_OPTION, OptionKeyState, XMods,
-        normalize_scroll_delta,
-    };
+mod modifier_tests {
+    use super::{CaptureModifiers, MAC_VK_LEFT_OPTION, MAC_VK_RIGHT_OPTION, OptionKeyState, XMods};
     use input_event::KeyboardEvent;
-
     #[test]
     fn right_option_uses_level_three_mask() {
         let mut state = OptionKeyState::default();
@@ -1100,42 +1090,5 @@ mod tests {
                 group: 0,
             }
         );
-    }
-
-    #[test]
-    fn scroll_delta_obeys_opt_in_and_natural_scrolling_for_both_numeric_types() {
-        for &(opt_in, natural, input, expected) in &[
-            (false, false, 12.5_f64, 12.5_f64),
-            (false, true, 12.5, 12.5),
-            (true, false, 12.5, -12.5),
-            (true, true, 12.5, 12.5),
-            (false, false, -12.5, -12.5),
-            (false, true, -12.5, -12.5),
-            (true, false, -12.5, 12.5),
-            (true, true, -12.5, -12.5),
-            (false, false, 0.0, 0.0),
-            (false, true, 0.0, 0.0),
-            (true, false, 0.0, 0.0),
-            (true, true, 0.0, 0.0),
-        ] {
-            assert_eq!(normalize_scroll_delta(input, opt_in, natural), expected);
-        }
-
-        for &(opt_in, natural, input, expected) in &[
-            (false, false, 120_i32, 120_i32),
-            (false, true, 120, 120),
-            (true, false, 120, -120),
-            (true, true, 120, 120),
-            (false, false, -120, -120),
-            (false, true, -120, -120),
-            (true, false, -120, 120),
-            (true, true, -120, -120),
-            (false, false, 0, 0),
-            (false, true, 0, 0),
-            (true, false, 0, 0),
-            (true, true, 0, 0),
-        ] {
-            assert_eq!(normalize_scroll_delta(input, opt_in, natural), expected);
-        }
     }
 }

@@ -1,18 +1,14 @@
 use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
+    cell::Cell,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use futures::StreamExt;
 use input_capture::{
-    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    CaptureEvent, CaptureHandle, CaptureProxyEvent, InputCaptureProxy, Position, WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::{
-    ProtoEvent,
-    capture::{CaptureProtocol, PeerProtocolEvent},
-};
+use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
@@ -33,10 +29,10 @@ pub(crate) enum ICaptureEvent {
     CaptureDisabled,
     /// capture disabled
     CaptureEnabled,
-    /// A (new) client was entered.
+    /// A (new) client was entered and is connected.
     /// In contrast to [`ICaptureEvent::CaptureBegin`] this
-    /// event is only triggered when the capture was
-    /// explicitly released in the meantime by
+    /// event is not triggered for unreachable clients and only
+    /// when the capture was explicitly released in the meantime by
     /// either the remote client leaving its device region,
     /// a new device entering the screen or the release bind.
     ClientEntered(u64),
@@ -45,7 +41,8 @@ pub(crate) enum ICaptureEvent {
     /// [`ICaptureEvent::ClientEntered`] for the leave side
     /// and fires on every release path (release-bind chord,
     /// remote `Leave`, explicit `Release` request, send
-    /// failure, or destroy of the active capture).
+    /// failure, end or failure of the capture, or destroy of
+    /// the active capture), provided that the client was entered before.
     ClientLeft(u64),
 }
 
@@ -78,6 +75,8 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
         options: input_capture::CaptureOptions,
     ) -> Self {
         let (request_tx, request_rx) = channel();
@@ -85,15 +84,20 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
             active_client: None,
-            backend,
-            options,
+            capture: InputCaptureProxy::with_options(
+                backend,
+                window_identifier,
+                notify_startup,
+                options,
+            ),
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
             conn,
             event_tx,
             request_rx,
-            release_bind: Rc::new(RefCell::new(release_bind)),
-            protocol: Default::default(),
+            release_bind,
+            serial: 0,
+            pending_modifiers: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -110,12 +114,18 @@ impl Capture {
             .expect("channel closed");
     }
 
-    pub(crate) async fn terminate(&mut self) {
+    /// Leaves the active client and returns the events that are still to be handled.
+    pub(crate) async fn terminate(&mut self) -> Vec<ICaptureEvent> {
         self.cancellation_token.cancel();
         log::debug!("terminating capture");
         if let Err(e) = (&mut self.task).await {
             log::warn!("{e}");
         }
+        let mut events = vec![];
+        while let Some(event) = self.event_rx.recv().await {
+            events.push(event);
+        }
+        events
     }
 
     pub(crate) fn create(
@@ -170,15 +180,16 @@ macro_rules! debounce {
 
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
-    backend: Option<input_capture::Backend>,
-    options: input_capture::CaptureOptions,
+    capture: InputCaptureProxy,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
-    release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
+    release_bind: Vec<scancode::Linux>,
     request_rx: Receiver<CaptureRequest>,
-    protocol: CaptureProtocol,
+    /// serial of the last [`ProtoEvent::Enter`]
+    serial: u32,
+    pending_modifiers: Option<Event>,
 }
 
 impl CaptureTask {
@@ -214,143 +225,108 @@ impl CaptureTask {
 
     async fn run(mut self) {
         loop {
-            if let Err(e) = self.do_capture().await {
-                log::warn!("input capture exited: {e}");
-            }
-            loop {
-                tokio::select! {
-                    r = self.request_rx.recv() => match r.expect("channel closed") {
-                        CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
-                        CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release => { /* nothing to do */ }
-                        CaptureRequest::SetReleaseBind(bind) => {
-                            self.release_bind.borrow_mut().clone_from(&bind);
-                        }
-                    },
-                    _ = self.cancellation_token.cancelled() => return,
-                }
-            }
-        }
-    }
-
-    async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
-        /* allow cancelling capture request */
-        let mut capture = tokio::select! {
-            r = InputCapture::with_options(self.backend, self.options) => r?,
-            _ = self.cancellation_token.cancelled() => return Ok(()),
-        };
-
-        let _capture_guard = DropGuard::new(
-            self.event_tx.clone(),
-            ICaptureEvent::CaptureEnabled,
-            ICaptureEvent::CaptureDisabled,
-        );
-
-        /* create barriers for active clients */
-        let r = self.create_captures(&mut capture).await;
-        if let Err(e) = r {
-            capture.terminate().await?;
-            return Err(e.into());
-        }
-
-        let r = self.do_capture_session(&mut capture).await;
-
-        // FIXME replace with async drop when stabilized
-        capture.terminate().await?;
-
-        r
-    }
-
-    async fn create_captures(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        let captures = self.captures.clone();
-        for (handle, pos, _type) in captures {
             tokio::select! {
-                r = capture.create(handle, pos) => r?,
-                _ = self.cancellation_token.cancelled() => return Ok(()),
-            }
-        }
-        Ok(())
-    }
-
-    async fn do_capture_session(
-        &mut self,
-        capture: &mut InputCapture,
-    ) -> Result<(), InputCaptureError> {
-        loop {
-            tokio::select! {
-                event = capture.next() => match event {
-                    Some(event) => self.handle_capture_event(capture, event?).await?,
-                    None => return Ok(()),
-                },
-                (handle, event) = self.conn.recv() => {
-                    match self.protocol.peer_event(handle, self.active_client, event) {
-                        // connection acknowlegded => set state to Sending
-                        PeerProtocolEvent::Acknowledged(snapshot) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            if let Some(event) = snapshot {
-                                if let Err(e) = self.conn.send(event, handle).await {
-                                    log::warn!("failed to send modifier snapshot after ACK: {e}");
-                                    self.release_capture(capture).await?;
-                                }
-                            }
-                        }
-                        // client disconnected
-                        PeerProtocolEvent::Leave => {
-                            log::info!("releasing capture: left remote client device region");
-                            self.release_capture(capture).await?;
-                        },
-                        PeerProtocolEvent::Ignore => {}
+                event = self.capture.event() => match event {
+                    CaptureProxyEvent::Enabled => self.send_event(ICaptureEvent::CaptureEnabled),
+                    CaptureProxyEvent::Disabled => {
+                        self.send_event(ICaptureEvent::CaptureDisabled);
+                        // the active client does not notice that capture failed
+                        self.release_capture().await;
+                    }
+                    CaptureProxyEvent::Capture(handle, event) => {
+                        self.handle_capture_event(handle, event).await
                     }
                 },
-                e = self.request_rx.recv() => match e.expect("channel closed") {
-                    CaptureRequest::Reenable => { /* already active */ },
-                    CaptureRequest::Release => self.release_capture(capture).await?,
-                    CaptureRequest::Create(h, p, t) => {
-                        self.add_capture(h, p, t);
-                        capture.create(h, p).await?;
-                    }
-                    CaptureRequest::Destroy(h) => {
-                        // If the capture we're tearing down is the
-                        // currently-active one, treat this as a
-                        // release for hook purposes. The release_capture
-                        // path also clears active_client and flushes
-                        // pressed-key state to the peer; without this,
-                        // `cli deactivate` (or a hostname change
-                        // re-creating the client) would skip leave_hook.
-                        if self.active_client == Some(h) {
-                            self.release_capture(capture).await?;
-                        }
-                        self.remove_capture(h);
-                        capture.destroy(h).await?;
-                    }
-                    CaptureRequest::SetReleaseBind(bind) => {
-                        self.release_bind.borrow_mut().clone_from(&bind);
-                    }
-                },
+                (handle, event) = self.conn.recv() => self.handle_response(handle, event).await,
+                r = self.request_rx.recv() => self.handle_request(r.expect("channel closed")).await,
                 _ = self.cancellation_token.cancelled() => break,
             }
         }
-        Ok(())
+        self.release_capture().await;
+        self.capture.terminate().await;
     }
 
-    async fn handle_capture_event(
-        &mut self,
-        capture: &mut InputCapture,
-        event: (CaptureHandle, CaptureEvent),
-    ) -> Result<(), CaptureError> {
-        let (handle, event) = event;
+    fn send_event(&self, event: ICaptureEvent) {
+        self.event_tx.send(event).expect("channel closed");
+    }
+
+    async fn handle_request(&mut self, request: CaptureRequest) {
+        match request {
+            CaptureRequest::Reenable => self.capture.reenable(),
+            CaptureRequest::Release => self.release_capture().await,
+            CaptureRequest::Create(h, p, t) => {
+                self.add_capture(h, p, t);
+                self.capture.create(h, p);
+            }
+            CaptureRequest::Destroy(h) => {
+                // If the capture we're tearing down is the
+                // currently-active one, treat this as a
+                // release for hook purposes. The release_capture
+                // path also clears active_client and flushes
+                // pressed-key state to the peer; without this,
+                // `cli deactivate` (or a hostname change
+                // re-creating the client) would skip leave_hook.
+                if self.active_client == Some(h) {
+                    self.release_capture().await;
+                }
+                self.remove_capture(h);
+                self.capture.destroy(h);
+            }
+            CaptureRequest::SetReleaseBind(bind) => self.release_bind = bind,
+        }
+    }
+
+    async fn handle_response(&mut self, handle: CaptureHandle, event: ProtoEvent) {
+        // we only care about events coming from the client we are currently connected to
+        if self.active_client != Some(handle) {
+            return;
+        }
+
+        // The peer may receive the entry snapshot before it processes Enter.
+        // Repeat the latest snapshot once the matching entry is acknowledged.
+        if let ProtoEvent::Ack(serial) = event {
+            if serial == self.serial || serial == 0 {
+                if let Some(snapshot) = self.pending_modifiers.take() {
+                    self.send(ProtoEvent::Input(snapshot), handle).await;
+                }
+            }
+            return;
+        }
+        // only `Leave` is relevant
+        if let ProtoEvent::Leave(serial) = event {
+            // older versions always send 0
+            if serial == 0 || serial == self.serial {
+                log::info!("releasing capture: left remote client device region");
+                self.release_capture().await;
+            } else {
+                // refers to an earlier entry => `Enter` got lost or did not arrive yet
+                log::debug!("client {handle} does not know that it was entered");
+                self.send(self.enter_event(handle), handle).await;
+            }
+        }
+    }
+
+    fn enter_event(&self, handle: CaptureHandle) -> ProtoEvent {
+        ProtoEvent::Enter {
+            position: to_proto_pos(self.get_pos(handle).opposite()),
+            serial: self.serial,
+        }
+    }
+
+    async fn handle_capture_event(&mut self, handle: CaptureHandle, event: CaptureEvent) {
         log::trace!("({handle}): {event:?}");
 
-        if capture.keys_pressed(&self.release_bind.borrow()) {
+        if self.capture.keys_pressed(&self.release_bind) {
             log::info!("releasing capture: release-bind pressed");
-            return self.release_capture(capture).await;
+            return self.release_capture().await;
         }
 
         if event == CaptureEvent::Begin {
-            self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
-                .expect("channel closed");
+            self.send_event(ICaptureEvent::CaptureBegin(handle));
+            // already released, e.g. by another capture at this position
+            if !self.capture.is_active() {
+                return;
+            }
         }
 
         // enter only capture (for incoming connections)
@@ -359,51 +335,71 @@ impl CaptureTask {
             // we release the capture
             if !self.is_default_capture_at(self.get_pos(handle)) {
                 log::info!("releasing capture: no active client at this position");
-                capture.release().await?;
+                self.capture.release();
             }
             // we dont care about events from incoming handles except for releasing the capture
-            return Ok(());
+            return;
         }
 
-        // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.protocol.begin();
-            self.active_client.replace(handle);
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
+        match event {
+            CaptureEvent::Begin => {
+                self.serial = self.serial.wrapping_add(1);
+                self.pending_modifiers = None;
+                // activated a new client
+                if self.send(self.enter_event(handle), handle).await
+                    && self.active_client.replace(handle) != Some(handle)
+                {
+                    self.send_event(ICaptureEvent::ClientEntered(handle));
+                }
+            }
+            CaptureEvent::Input(e) => {
+                if matches!(e, Event::Keyboard(KeyboardEvent::Modifiers { .. })) {
+                    self.pending_modifiers = Some(e);
+                }
+                self.send(ProtoEvent::Input(e), handle).await;
+            }
+            CaptureEvent::End => {
+                log::info!("releasing capture: no longer capturing");
+                self.release_capture().await;
+            }
         }
+    }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
-
-        let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => self.protocol.input(e, opposite_pos),
-        };
-
-        if let Err(e) = self.conn.send(event, handle).await {
+    /// Releases the capture and returns `false` if the client can not be reached.
+    async fn send(&mut self, event: ProtoEvent, handle: CaptureHandle) -> bool {
+        let result = self.conn.send(event, handle).await;
+        if let Err(e) = &result {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             // Funnel through release_capture so the leave_hook
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
-            // Begin from a different handle).
-            self.release_capture(capture).await?;
+            // Begin from a different handle). The send just failed, so
+            // skip the key-up/Leave messages: they fail the same way and
+            // each logs a warning on every edge crossing.
+            self.release_capture_with(false).await;
         }
-        Ok(())
+        result.is_ok()
     }
 
-    async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+    async fn release_capture(&mut self) {
+        self.release_capture_with(true).await
+    }
+
+    async fn release_capture_with(&mut self, notify_peer: bool) {
+        self.pending_modifiers = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
-            self.protocol.release();
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
             // disappearing.
-            self.event_tx
-                .send(ICaptureEvent::ClientLeft(handle))
-                .expect("channel closed");
+            self.send_event(ICaptureEvent::ClientLeft(handle));
+            if !notify_peer {
+                self.capture.take_pressed_keys();
+                self.capture.release();
+                return;
+            }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four
@@ -414,7 +410,7 @@ impl CaptureTask {
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
-            for key in capture.take_pressed_keys() {
+            for key in self.capture.take_pressed_keys() {
                 let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key: key as u32,
@@ -440,11 +436,11 @@ impl CaptureTask {
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+            if let Err(e) = self.conn.send(ProtoEvent::Leave(self.serial), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        capture.release().await
+        self.capture.release();
     }
 }
 
@@ -467,26 +463,5 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
-    }
-}
-
-struct DropGuard<T> {
-    tx: Sender<T>,
-    on_drop: Option<T>,
-}
-
-impl<T> DropGuard<T> {
-    fn new(tx: Sender<T>, on_new: T, on_drop: T) -> Self {
-        tx.send(on_new).expect("channel closed");
-        let on_drop = Some(on_drop);
-        Self { tx, on_drop }
-    }
-}
-
-impl<T> Drop for DropGuard<T> {
-    fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
     }
 }
